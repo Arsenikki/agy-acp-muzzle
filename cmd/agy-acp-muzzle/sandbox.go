@@ -184,3 +184,23 @@ func resolveDisabledTools(fs *flag.FlagSet, fromFlag listFlag) listFlag {
 	}
 	return defaultDisabledTools
 }
+
+// resolveAdditionalDirs picks extra directories exposed to open sessions: the
+// flag if given, else $AGY_ACP_MUZZLE_ADDITIONAL_DIRS.
+func resolveAdditionalDirs(fs *flag.FlagSet, fromFlag listFlag) listFlag {
+	given := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "additional-dirs" {
+			given = true
+		}
+	})
+	if given {
+		return fromFlag
+	}
+	if v, ok := os.LookupEnv("AGY_ACP_MUZZLE_ADDITIONAL_DIRS"); ok {
+		var l listFlag
+		_ = l.Set(v)
+		return l
+	}
+	return nil
+}

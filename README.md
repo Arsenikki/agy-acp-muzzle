@@ -119,6 +119,7 @@ A single run can then be locked with `paseo run --env AGY_LOCKDOWN=1 …`.
 | `--steer-grace` | `AGY_ACP_MUZZLE_STEER_GRACE` | `1s` | a prompt this soon after a cancel steers: the turn is cancelled only once no tool call runs (`0` forwards cancels at once) |
 | `--steer-wait` | `AGY_ACP_MUZZLE_STEER_WAIT` | `30s` | when steering, cancel anyway after this long |
 | `--disabled-tools` | `AGY_ACP_MUZZLE_DISABLED_TOOLS` | `run_workflow` | built-ins removed from open sessions |
+| `--additional-dirs` | `AGY_ACP_MUZZLE_ADDITIONAL_DIRS` | | extra existing directories exposed to open sessions (`additionalDirectories`) |
 | `--flat-models` | | off | pass the kernel's flat per-thinking-level model list (default: one model per family plus a thinking-level option, like Claude in Paseo) |
 | `--no-cache` | | off | always start the kernel for probes |
 | `--sandbox-exec`, `--sandbox-ro`, `--sandbox-rw`, `--sandbox-port` | | | extend the locked Landlock rules |
