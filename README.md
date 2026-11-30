@@ -27,6 +27,8 @@ resource and reliability gaps fixed on the way.
   - a watchdog cancels turns whose kernel goes silent;
   - a turn cut off by a crash of the kernel's harness is continued
     automatically (twice by default) before it fails;
+  - steering a running turn (cancel + new prompt, as Paseo does) waits for
+    the running tool call to finish instead of killing it;
   - a kernel crash fails the request in flight, and the next request recovers.
 - **History that survives restarts:** `session/load` replays the
   conversation from the kernel's own store.
@@ -114,6 +116,8 @@ A single run can then be locked with `paseo run --env AGY_LOCKDOWN=1 …`.
 | `--turn-timeout` | `AGY_ACP_MUZZLE_TURN_TIMEOUT` | `10m` | fail a turn after this long without kernel output |
 | `--turn-guard` | | on | fail kernel-error and empty turns |
 | `--auto-continue` | `AGY_ACP_MUZZLE_AUTO_CONTINUE` | `2` | continue a turn the kernel's harness crashed in up to this many times (`0` disables) |
+| `--steer-grace` | `AGY_ACP_MUZZLE_STEER_GRACE` | `1s` | a prompt this soon after a cancel steers: the turn is cancelled only once no tool call runs (`0` forwards cancels at once) |
+| `--steer-wait` | `AGY_ACP_MUZZLE_STEER_WAIT` | `30s` | when steering, cancel anyway after this long |
 | `--disabled-tools` | `AGY_ACP_MUZZLE_DISABLED_TOOLS` | `run_workflow` | built-ins removed from open sessions |
 | `--flat-models` | | off | pass the kernel's flat per-thinking-level model list (default: one model per family plus a thinking-level option, like Claude in Paseo) |
 | `--no-cache` | | off | always start the kernel for probes |

@@ -43,12 +43,13 @@ type turn struct {
 	client    string // the client's prompt request id (the map key, unless continued)
 	content   bool   // any agent message text or tool call seen
 	errText   strings.Builder
-	answered  bool // already failed by the watchdog; drop the kernel's answer
-	continues int  // continuation prompts sent after harness crashes
+	answered  bool            // already failed by the watchdog; drop the kernel's answer
+	continues int             // continuation prompts sent after harness crashes
+	openTools map[string]bool // tool calls started and not yet completed or failed
 }
 
 func (s *Supervisor) startTurn(id, session string) {
-	s.turns[id] = &turn{session: session, client: id}
+	s.turns[id] = &turn{session: session, client: id, openTools: map[string]bool{}}
 }
 
 // observeUpdate records a kernel session/update for the turns of its session.
@@ -63,6 +64,8 @@ func (s *Supervisor) observeUpdate(env *acp.Envelope) {
 			Content struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			ToolCallID string `json:"toolCallId"`
+			Status     string `json:"status"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(env.Params, &p) != nil {
@@ -89,6 +92,14 @@ func (s *Supervisor) observeUpdate(env *acp.Envelope) {
 		case "tool_call", "tool_call_update":
 			t.content = true
 			t.errText.Reset() // the turn went on: that was not the kernel's error
+			id := p.Update.ToolCallID
+			switch {
+			case id == "":
+			case p.Update.Status == "completed" || p.Update.Status == "failed":
+				delete(t.openTools, id)
+			case p.Update.Kind == "tool_call" || p.Update.Status == "pending" || p.Update.Status == "in_progress":
+				t.openTools[id] = true
+			}
 		}
 	}
 }

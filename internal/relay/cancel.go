@@ -53,17 +53,19 @@ func (s *Supervisor) readClient(line []byte) {
 	_ = s.replyCancelled(t.id)
 }
 
-// cancelTurns answers every open prompt of a kernel session as cancelled and
-// starts draining the session. Held prompts count as open: from the client's
-// view they are the active turn.
-func (s *Supervisor) cancelTurns(session string) {
+// cancelTurns answers every open prompt of a kernel session as cancelled. Held
+// prompts count as open: from the client's view they are the active turn. It
+// reports whether it interrupted a turn running in the kernel; the caller then
+// drains the session or holds the cancel back (see steer.go).
+func (s *Supervisor) cancelTurns(session string) bool {
+	interrupted := false
 	for _, t := range s.turns {
 		if t.session != session || t.answered {
 			continue
 		}
 		t.answered = true
+		interrupted = true
 		delete(s.inflightClient, t.client)
-		s.draining[session] = time.Now()
 		_ = s.replyCancelled(json.RawMessage(t.client))
 	}
 	for _, line := range s.held[session] {
@@ -73,6 +75,7 @@ func (s *Supervisor) cancelTurns(session string) {
 		}
 	}
 	delete(s.held, session)
+	return interrupted
 }
 
 // drainingLine handles kernel output for a draining session: updates are
@@ -97,20 +100,31 @@ func (s *Supervisor) drainingLine(env *acp.Envelope) bool {
 	return false
 }
 
-// holdPrompt queues a prompt for a draining session. It reports whether it
-// did.
+// holdPrompt queues a prompt for a draining session, or for one whose cancel
+// is held back, which makes the prompt a steer. It reports whether it did.
 func (s *Supervisor) holdPrompt(env *acp.Envelope, line []byte, session string) bool {
-	if _, ok := s.draining[session]; !ok {
+	st, steering := s.steers[session]
+	if _, ok := s.draining[session]; !ok && !steering {
 		return false
 	}
 	s.held[session] = append(s.held[session], line)
 	s.inflightClient[string(env.ID)] = env.Method
+	if steering {
+		s.startSteer(session, st)
+		return true
+	}
 	s.Log.Debug("prompt held until the cancelled turn ends", "session", session)
 	return true
 }
 
-// endDrain ends a session's draining and forwards its held prompts.
+// endDrain ends a session's draining and forwards its held prompts. A turn
+// that ends while its cancel is held back ends the same way: the cancel is
+// moot.
 func (s *Supervisor) endDrain(session string) {
+	if _, ok := s.steers[session]; ok {
+		delete(s.steers, session)
+		s.draining[session] = time.Now()
+	}
 	if _, ok := s.draining[session]; !ok {
 		return
 	}

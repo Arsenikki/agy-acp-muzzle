@@ -200,6 +200,9 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   into JSON-RPC errors (`-32003`). Measured: a locked hostile prompt's turn
   now fails visibly, and the next prompt in the session works.
   The error text is caught even after other text of the turn.
+  `--turn-timeout` (default 10 min) fails and cancels a turn whose kernel
+  is silent that long. It doesn't fire while the kernel waits on the client
+  (e.g. a permission prompt).
 - **Harness crashes:** mid-turn the kernel's harness process can die
   ("Agent execution error: Harness process exited unexpectedly (WS close
   code 1011)", seen during a long web search). `--auto-continue` (default 2)
@@ -212,9 +215,21 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   `AntigravityConnectionError`), but its next prompt hits the closed
   websocket and rebuilds the agent from the persisted trajectory, keeping
   the history (read from the kernel source; not yet seen live).
-  `--turn-timeout` (default 10 min) fails and cancels a turn whose kernel
-  is silent that long. It doesn't fire while the kernel waits on the client
-  (e.g. a permission prompt).
+- **Steering:** the kernel has no ACP way to take a message mid-turn (its
+  SDK can inject one, but the ACP server doesn't expose it; a second
+  `session/prompt` during a turn fails). Paseo steers providers without
+  native steering by cancelling the turn and sending the new prompt right
+  after, which kills whatever tool call runs. `--steer-grace` (default 1 s)
+  answers the cancel at once but holds it back from the kernel: a prompt
+  within the window is a steer, held until no tool call of the turn is open
+  (tracked from `tool_call` / `tool_call_update` status), at most
+  `--steer-wait` (default 30 s), then the cancel goes to the kernel and the
+  prompt follows once the turn has ended. Kernel output during the window is
+  buffered: relayed for a steer, dropped for a stop. No prompt means a stop,
+  forwarded when the window ends (a stop takes effect up to 1 s later);
+  another cancel stops at once. A turn that ends by itself meanwhile just
+  lets the prompt go. Long-running background commands stay open across a
+  turn, so steering past one waits the full `--steer-wait`.
 - **Workspace pollution:** in open mode the kernel writes
   `skills/system/run-workflow/SKILL.md` into the session cwd. It comes from
   the `run_workflow` built-in: with it disabled the workspace stays empty

@@ -59,6 +59,8 @@ func run(args []string) int {
 	turnGuard := fs.Bool("turn-guard", true, "fail turns that end in a kernel error text or without any output")
 	turnTimeout := fs.Duration("turn-timeout", envDuration("AGY_ACP_MUZZLE_TURN_TIMEOUT", 10*time.Minute), "fail and cancel a turn whose kernel produces no output for this long (0 disables)")
 	autoContinue := fs.Int("auto-continue", envInt("AGY_ACP_MUZZLE_AUTO_CONTINUE", 2), "continue a turn the kernel's harness crashed in up to this many times before failing it (0 disables)")
+	steerGrace := fs.Duration("steer-grace", envDuration("AGY_ACP_MUZZLE_STEER_GRACE", time.Second), "hold a cancel back this long: a prompt within it steers, cancelling the turn only once no tool call runs (0 forwards cancels at once)")
+	steerWait := fs.Duration("steer-wait", envDuration("AGY_ACP_MUZZLE_STEER_WAIT", 30*time.Second), "when steering, cancel the turn after this long even if a tool call still runs")
 	flatModels := fs.Bool("flat-models", false, "pass the kernel's flat per-thinking-level model list to the client (default: one model per family plus a thinking-level option)")
 	noCache := fs.Bool("no-cache", false, "always start the kernel for initialize and session/new (no probe fast path)")
 	idle := fs.Duration("idle-timeout", envDuration("AGY_ACP_MUZZLE_IDLE_TIMEOUT", 3*time.Minute), "stop the kernel after this long with nothing in flight; the next request restores it (0 disables)")
@@ -98,7 +100,7 @@ func run(args []string) int {
 		return 2
 	}
 
-	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, autoContinue: *autoContinue, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
+	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, autoContinue: *autoContinue, steerGrace: *steerGrace, steerWait: *steerWait, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
 	if o.srcHome, err = sourceGeminiHome(); err != nil {
 		log.Error("cannot resolve the Gemini home", "err", err)
 		return 1
@@ -151,6 +153,8 @@ type options struct {
 	disabledTools []string      // built-in tools taken away from open sessions
 	turnTimeout   time.Duration // fail a turn after this long without kernel output
 	autoContinue  int           // continuations of a turn after harness crashes
+	steerGrace    time.Duration // hold a cancel back this long to see whether it steers
+	steerWait     time.Duration // longest wait for a safe point when steering
 	stdin         io.Reader     // client -> muzzle
 	stdout        io.Writer     // muzzle -> client
 }
@@ -230,6 +234,8 @@ func serve(log *slog.Logger, o options) (int, error) {
 		HideModelVariants: !o.flatModels,
 		TurnTimeout:       o.turnTimeout,
 		AutoContinue:      o.autoContinue,
+		SteerGrace:        o.steerGrace,
+		SteerWait:         o.steerWait,
 		Log:               log,
 	}
 	if o.cache {
