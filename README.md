@@ -148,6 +148,11 @@ go build -o acp-smoke ./cmd/acp-smoke
 ./acp-smoke -prompt "Reply with PONG" -- ./agy-acp-muzzle --locked
 ```
 
+Releases are automatic: every `feat:`, `fix:` or `perf:` commit merged to
+`main` cuts the next version (tag, GitHub release, binaries and `SHA256SUMS`)
+via semantic-release once CI passes. Other commit types release nothing. Don't
+tag by hand.
+
 ## License
 
 Apache-2.0. Community project, not affiliated with Google or Paseo.
