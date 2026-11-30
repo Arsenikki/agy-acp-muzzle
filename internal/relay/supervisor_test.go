@@ -24,6 +24,24 @@ type fakeKernels struct {
 	continueCrashes int
 	continueHang    bool // continuation prompts wait for session/cancel
 	continueEmpty   bool // continuation prompts end without output
+	// A "tool" prompt starts tool call t1, which completes after toolDuration
+	// (never if zero); with toolEndsTurn the turn then ends by itself,
+	// otherwise it waits for session/cancel.
+	toolDuration time.Duration
+	toolEndsTurn bool
+	events       []string // "tool-done" and "cancel", in order
+}
+
+func (f *fakeKernels) event(e string) {
+	f.mu.Lock()
+	f.events = append(f.events, e)
+	f.mu.Unlock()
+}
+
+func (f *fakeKernels) eventLog() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return fmt.Sprint(f.events)
 }
 
 func (f *fakeKernels) start() (*Process, error) {
@@ -70,6 +88,7 @@ func (f *fakeKernels) start() (*Process, error) {
 				time.Sleep(f.initDelay)
 				reply(map[string]any{})
 			case "session/cancel":
+				f.event("cancel")
 				// Like the real kernel, take a while, emit a late update and
 				// answer the cancelled prompt with an error.
 				if slowID != nil {
@@ -140,6 +159,31 @@ func (f *fakeKernels) start() (*Process, error) {
 					reply(map[string]any{"stopReason": "end_turn"})
 				case "slow-cancel":
 					slowID = id
+				case "tool":
+					toolUpdate := func(kind, status string) {
+						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+							"sessionId": "s1", "update": map[string]any{"sessionUpdate": kind, "toolCallId": "t1", "status": status},
+						}})
+					}
+					toolUpdate("tool_call", "in_progress")
+					f.mu.Lock()
+					dur, ends := f.toolDuration, f.toolEndsTurn
+					f.mu.Unlock()
+					if !ends {
+						slowID = id
+					}
+					if dur > 0 {
+						pid := id
+						go func() {
+							time.Sleep(dur)
+							f.event("tool-done")
+							toolUpdate("tool_call_update", "completed")
+							if ends {
+								update("turn done")
+								send(map[string]any{"jsonrpc": "2.0", "id": pid, "result": map[string]any{"stopReason": "end_turn"}})
+							}
+						}()
+					}
 				case "self-cancel":
 					send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603, "message": "Internal error", "data": map[string]any{"details": "The request was cancelled by the client."}}})
 				case "hang":

@@ -57,6 +57,13 @@ type Supervisor struct {
 	// continued before the crash reaches the client (zero disables).
 	AutoContinue int
 
+	// SteerGrace holds a cancel back from the kernel this long: a prompt
+	// within it steers, cancelling the turn only at the next safe point (no
+	// tool call running), waiting at most SteerWait. Zero forwards cancels at
+	// once. See steer.go.
+	SteerGrace time.Duration
+	SteerWait  time.Duration
+
 	// HideModelVariants drops the kernel's flat per-thinking-level model list
 	// from results, leaving one model per family plus the thinking_level option
 	// (see models.go).
@@ -80,6 +87,7 @@ type Supervisor struct {
 	trigger      *trigger             // client request being handled (see cancel.go)
 	draining     map[string]time.Time // kernel session -> cancelled turn not yet over
 	held         map[string][][]byte  // kernel session -> prompts waiting for the drain
+	steers       map[string]*steer    // kernel session -> cancel held back (see steer.go)
 
 	toClient *lineWriter
 	k        *kernelConn
@@ -135,6 +143,7 @@ func (s *Supervisor) Run() error {
 	s.turns = map[string]*turn{}
 	s.draining = map[string]time.Time{}
 	s.held = map[string][][]byte{}
+	s.steers = map[string]*steer{}
 
 	s.clientCh = make(chan []byte)
 	go readLines(s.ClientIn, s.clientCh, nil)
@@ -143,6 +152,8 @@ func (s *Supervisor) Run() error {
 	idle.Stop()
 	watchdog := time.NewTicker(watchdogInterval(s.TurnTimeout))
 	defer watchdog.Stop()
+	steerTicker := time.NewTicker(steerTick)
+	defer steerTicker.Stop()
 	defer s.stopKernel("client gone")
 	defer s.releaseFill()
 
@@ -163,6 +174,10 @@ func (s *Supervisor) Run() error {
 		var kernelLines chan []byte
 		if s.k != nil {
 			kernelLines = s.k.lines
+		}
+		var steerC <-chan time.Time
+		if len(s.steers) > 0 {
+			steerC = steerTicker.C
 		}
 		select {
 		case line, ok := <-s.clientCh:
@@ -189,6 +204,10 @@ func (s *Supervisor) Run() error {
 			// tick would postpone idle shutdown forever.
 			stalled := s.checkStalledTurns(now)
 			if expired := s.expireDrains(now); !stalled && !expired {
+				continue
+			}
+		case now := <-steerC:
+			if !s.checkSteers(now) {
 				continue
 			}
 		}
@@ -263,7 +282,20 @@ func (s *Supervisor) fromClient(line []byte) error {
 		return s.toKernel(d.Forward)
 	case acp.KindNotification:
 		if env.Method == "session/cancel" {
-			s.cancelTurns(sid)
+			if _, held := s.steers[sid]; held {
+				// Cancelled again (the steering prompt, or before one came):
+				// a stop, at once.
+				s.cancelTurns(sid)
+				s.releaseCancel(sid)
+				return nil
+			}
+			if s.cancelTurns(sid) {
+				if s.SteerGrace > 0 && s.k != nil {
+					s.deferCancel(sid)
+					return nil
+				}
+				s.draining[sid] = time.Now()
+			}
 		}
 		if s.k == nil {
 			return nil // e.g. session/cancel: nothing is running
@@ -319,9 +351,25 @@ func (s *Supervisor) track(env *acp.Envelope, forwarded []byte) {
 func (s *Supervisor) fromKernel(line []byte) error {
 	env, err := acp.Parse(line)
 	s.lastKernelOutput = time.Now()
-	if err == nil && env.Kind() != acp.KindResponse && s.drainingLine(env) {
-		return nil // belongs to a turn the client already saw cancelled
+	if err == nil && env.Kind() != acp.KindResponse {
+		if s.drainingLine(env) {
+			return nil // belongs to a turn the client already saw cancelled
+		}
+		if s.steerLine(env, line) {
+			return nil // held until it's clear whether the cancel steers
+		}
 	}
+	return s.relay(env, err, line)
+}
+
+// relayKernel relays kernel output held back earlier (see steer.go).
+func (s *Supervisor) relayKernel(line []byte) error {
+	env, err := acp.Parse(line)
+	return s.relay(env, err, line)
+}
+
+// relay handles one kernel line on its way to the client.
+func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 	if err == nil && env.Kind() == acp.KindResponse {
 		id := string(env.ID)
 		if strings.HasPrefix(id, `"`+svIDPrefix) {
@@ -545,6 +593,7 @@ func (s *Supervisor) stopKernel(reason string) {
 func (s *Supervisor) reset() {
 	clear(s.draining)
 	clear(s.held)
+	clear(s.steers)
 	clear(s.turns)
 	s.releaseFill() // a kernel that died cannot fill the cache
 	s.k = nil
