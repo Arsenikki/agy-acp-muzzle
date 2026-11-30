@@ -55,7 +55,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 26
       - run: npx --yes -p semantic-release@24 -p @semantic-release/exec@6 semantic-release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
