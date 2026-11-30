@@ -59,3 +59,31 @@ func TestResolveDisabledTools(t *testing.T) {
 		t.Errorf("flag over env: %v", got)
 	}
 }
+
+func TestResolveAdditionalDirs(t *testing.T) {
+	parse := func(args ...string) (*flag.FlagSet, listFlag) {
+		fs := flag.NewFlagSet("t", flag.ContinueOnError)
+		var l listFlag
+		fs.Var(&l, "additional-dirs", "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return fs, l
+	}
+	fs, l := parse()
+	if got := resolveAdditionalDirs(fs, l); len(got) != 0 {
+		t.Errorf("default: %v", got)
+	}
+	t.Setenv("AGY_ACP_MUZZLE_ADDITIONAL_DIRS", "/workspaces, /data/paseo")
+	if got := resolveAdditionalDirs(fs, l); !reflect.DeepEqual(got, listFlag{"/workspaces", "/data/paseo"}) {
+		t.Errorf("env: %v", got)
+	}
+	fs, l = parse("--additional-dirs", "/tmp/only")
+	if got := resolveAdditionalDirs(fs, l); !reflect.DeepEqual(got, listFlag{"/tmp/only"}) {
+		t.Errorf("flag over env: %v", got)
+	}
+	fs, l = parse("--additional-dirs", "")
+	if got := resolveAdditionalDirs(fs, l); len(got) != 0 {
+		t.Errorf("empty flag over env: %v", got)
+	}
+}

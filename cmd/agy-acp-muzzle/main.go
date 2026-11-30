@@ -56,6 +56,8 @@ func run(args []string) int {
 	verbose := fs.Bool("v", truthy(os.Getenv("AGY_ACP_MUZZLE_DEBUG")), "debug logging, incl. every client request's method (default from $AGY_ACP_MUZZLE_DEBUG)")
 	var disabledTools listFlag
 	fs.Var(&disabledTools, "disabled-tools", "built-in kernel tools to disable in open sessions (repeatable, comma-separated; replaces the default \"run_workflow\"; also $AGY_ACP_MUZZLE_DISABLED_TOOLS)")
+	var additionalDirs listFlag
+	fs.Var(&additionalDirs, "additional-dirs", "extra existing directories exposed to open sessions via ACP additionalDirectories (repeatable, comma-separated; also $AGY_ACP_MUZZLE_ADDITIONAL_DIRS)")
 	turnGuard := fs.Bool("turn-guard", true, "fail turns that end in a kernel error text or without any output")
 	turnTimeout := fs.Duration("turn-timeout", envDuration("AGY_ACP_MUZZLE_TURN_TIMEOUT", 10*time.Minute), "fail and cancel a turn whose kernel produces no output for this long (0 disables)")
 	autoContinue := fs.Int("auto-continue", envInt("AGY_ACP_MUZZLE_AUTO_CONTINUE", 2), "continue a turn the kernel's harness crashed in up to this many times before failing it (0 disables)")
@@ -71,6 +73,7 @@ func run(args []string) int {
 		return 2
 	}
 	disabledTools = resolveDisabledTools(fs, disabledTools)
+	additionalDirs = resolveAdditionalDirs(fs, additionalDirs)
 	if *showVersion {
 		fmt.Println(version)
 		return 0
@@ -100,7 +103,7 @@ func run(args []string) int {
 		return 2
 	}
 
-	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, autoContinue: *autoContinue, steerGrace: *steerGrace, steerWait: *steerWait, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
+	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, additionalDirs: additionalDirs, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, autoContinue: *autoContinue, steerGrace: *steerGrace, steerWait: *steerWait, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
 	if o.srcHome, err = sourceGeminiHome(); err != nil {
 		log.Error("cannot resolve the Gemini home", "err", err)
 		return 1
@@ -141,22 +144,23 @@ func kernelArgv(kernel string, rest []string) ([]string, error) {
 
 // options configures one serve call.
 type options struct {
-	argv          []string // kernel command line
-	locked        bool     // apply the locked policy
-	tmpBase       string   // parent of a locked connection's private directories
-	srcHome       string   // Gemini home holding the kernel credentials (locked)
-	sandbox       sandboxConfig
-	idleTimeout   time.Duration // stop an idle kernel after this long (0: never)
-	cache         bool          // answer probes from the kernel's cached answers
-	flatModels    bool          // keep the kernel's flat per-thinking-level model list
-	turnGuard     bool          // fail kernel-error and empty turns
-	disabledTools []string      // built-in tools taken away from open sessions
-	turnTimeout   time.Duration // fail a turn after this long without kernel output
-	autoContinue  int           // continuations of a turn after harness crashes
-	steerGrace    time.Duration // hold a cancel back this long to see whether it steers
-	steerWait     time.Duration // longest wait for a safe point when steering
-	stdin         io.Reader     // client -> muzzle
-	stdout        io.Writer     // muzzle -> client
+	argv           []string // kernel command line
+	locked         bool     // apply the locked policy
+	tmpBase        string   // parent of a locked connection's private directories
+	srcHome        string   // Gemini home holding the kernel credentials (locked)
+	sandbox        sandboxConfig
+	idleTimeout    time.Duration // stop an idle kernel after this long (0: never)
+	cache          bool          // answer probes from the kernel's cached answers
+	flatModels     bool          // keep the kernel's flat per-thinking-level model list
+	turnGuard      bool          // fail kernel-error and empty turns
+	disabledTools  []string      // built-in tools taken away from open sessions
+	additionalDirs []string      // extra directories exposed to open sessions
+	turnTimeout    time.Duration // fail a turn after this long without kernel output
+	autoContinue   int           // continuations of a turn after harness crashes
+	steerGrace     time.Duration // hold a cancel back this long to see whether it steers
+	steerWait      time.Duration // longest wait for a safe point when steering
+	stdin          io.Reader     // client -> muzzle
+	stdout         io.Writer     // muzzle -> client
 }
 
 // serve starts the kernel, relays until its output ends and returns its exit
@@ -204,8 +208,8 @@ func serve(log *slog.Logger, o options) (int, error) {
 		log.Debug("locked session", "workdir", env.Workdir)
 	}
 
-	if !o.locked && len(o.disabledTools) > 0 {
-		r.FromClient = (&policy.Open{DisabledTools: o.disabledTools}).FromClient
+	if !o.locked && (len(o.disabledTools) > 0 || len(o.additionalDirs) > 0) {
+		r.FromClient = (&policy.Open{DisabledTools: o.disabledTools, AdditionalDirs: o.additionalDirs}).FromClient
 	}
 	start := func() (*relay.Process, error) {
 		return startKernel(log, argv, filepath.Dir(o.argv[0]), kernelEnv, os.Stderr)

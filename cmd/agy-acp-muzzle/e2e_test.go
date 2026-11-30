@@ -418,3 +418,49 @@ func TestOrphansReaped(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+func TestOpenAdditionalDirsEndToEnd(t *testing.T) {
+	setProbes(t)
+	extra := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "missing")
+	c := startServe(t, options{additionalDirs: []string{extra, missing}})
+
+	c.send(initLine)
+	_ = c.next()
+
+	c.send(newLine)
+	sess := c.next()
+	got := path(sess, "result", "echo", "additionalDirectories")
+	if dirs, ok := got.([]any); !ok || len(dirs) != 1 || dirs[0] != extra {
+		t.Fatalf("additionalDirectories = %v, want [%s]", got, extra)
+	}
+	if code := c.close(); code != 0 {
+		t.Errorf("exit code %d", code)
+	}
+}
+
+func TestLockedIgnoresAdditionalDirsEndToEnd(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, filepath.Join(src, consumerTokenRel), `{"refresh_token":"x"}`)
+	tmpBase := t.TempDir()
+	_, sbErr := sandbox.Check()
+	extra := t.TempDir()
+	c := startServe(t, options{
+		locked:         true,
+		tmpBase:        tmpBase,
+		srcHome:        src,
+		sandbox:        sandboxConfig{disabled: sbErr != nil},
+		additionalDirs: []string{extra},
+	})
+
+	c.send(initLine)
+	_ = c.next()
+	c.send(newLine)
+	sess := c.next()
+	if got := path(sess, "result", "echo", "additionalDirectories"); got != nil {
+		t.Fatalf("locked mode leaked additionalDirectories: %v", got)
+	}
+	if code := c.close(); code != 0 {
+		t.Errorf("exit code %d", code)
+	}
+}
