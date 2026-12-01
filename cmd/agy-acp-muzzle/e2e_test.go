@@ -30,8 +30,9 @@ const orphanEnv = "AGY_ACP_MUZZLE_ORPHAN"
 // The fake kernel tries these from inside its sandbox (if any) and reports the
 // results in its initialize response.
 const (
-	probeSecretEnv = "AGY_ACP_MUZZLE_PROBE_SECRET" // a file outside the allowed paths
-	probeAddrEnv   = "AGY_ACP_MUZZLE_PROBE_ADDR"   // a local TCP listener
+	probeSecretEnv    = "AGY_ACP_MUZZLE_PROBE_SECRET" // a file outside the allowed paths
+	probeAddrEnv      = "AGY_ACP_MUZZLE_PROBE_ADDR"   // a local TCP listener
+	kernelSpawnLogEnv = "AGY_ACP_MUZZLE_KERNEL_SPAWNS"
 )
 
 func TestMain(m *testing.M) {
@@ -79,6 +80,12 @@ func probes() map[string]string {
 // (plus its environment), and on session/prompt asks permission for a shell
 // command, reports the answer it got in a session/update, then ends the turn.
 func fakeKernel(in io.Reader, out io.Writer) int {
+	if p := os.Getenv(kernelSpawnLogEnv); p != "" {
+		if f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+		}
+	}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	send := func(v any) {
@@ -132,7 +139,12 @@ func fakeKernel(in io.Reader, out io.Writer) int {
 				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32000, "message": "bad code " + code}})
 			}
 		case "session/new":
-			reply(map[string]any{"sessionId": "s1", "modes": map[string]any{"currentModeId": "default"}, "echo": msg.Params})
+			reply(map[string]any{
+				"sessionId":     "s1",
+				"modes":         map[string]any{"currentModeId": "default"},
+				"configOptions": []any{map[string]any{"id": "thinking_level", "currentValue": "medium"}},
+				"echo":          msg.Params,
+			})
 		case "session/prompt":
 			send(map[string]any{"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": map[string]any{
 				"sessionId": "s1",
@@ -462,5 +474,98 @@ func TestLockedIgnoresAdditionalDirsEndToEnd(t *testing.T) {
 	}
 	if code := c.close(); code != 0 {
 		t.Errorf("exit code %d", code)
+	}
+}
+
+func TestLazyRestoreEndToEnd(t *testing.T) {
+	src := t.TempDir()
+	spawnLog := filepath.Join(t.TempDir(), "spawns")
+	t.Setenv(kernelSpawnLogEnv, spawnLog)
+
+	// 1. Warm the FileCache.
+	c1 := startServe(t, options{srcHome: src, cache: true})
+	c1.send(initLine)
+	_ = c1.next()
+	c1.send(newLine)
+	_ = c1.next()
+	if code := c1.close(); code != 0 {
+		t.Fatalf("c1 exit code %d", code)
+	}
+
+	// 2. Create a lazy session, prompt it so the placeholder -> s1 mapping persists.
+	c2 := startServe(t, options{srcHome: src, cache: true})
+	c2.send(initLine)
+	_ = c2.next()
+	c2.send(newLine)
+	sess := c2.next()
+	ph, _ := path(sess, "result", "sessionId").(string)
+	if ph == "" || ph == "s1" {
+		t.Fatalf("want placeholder sessionId, got %v", sess)
+	}
+	c2.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"hi"}]}}`, ph))
+	if req := c2.next(); req["method"] != "session/request_permission" {
+		t.Fatalf("want permission request, got %v", req)
+	}
+	c2.send(`{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+	_ = c2.next() // session/update
+	if resp := c2.next(); path(resp, "result", "stopReason") != "end_turn" {
+		t.Fatalf("c2 prompt = %v", resp)
+	}
+	if code := c2.close(); code != 0 {
+		t.Fatalf("c2 exit code %d", code)
+	}
+
+	// 3. Simulate daemon restart: replay initialize, session/load, and settings;
+	// zero kernel processes may be spawned until session/prompt arrives.
+	_ = os.Remove(spawnLog)
+	c3 := startServe(t, options{srcHome: src, cache: true})
+	c3.send(initLine)
+	_ = c3.next()
+	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":%q,"cwd":"/home/user/project"}}`, ph))
+	if r := c3.next(); path(r, "result", "modes", "currentModeId") != "default" {
+		t.Fatalf("cached load = %v", r)
+	}
+	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":%q,"modeId":"default"}}`, ph))
+	if r := c3.next(); r["result"] == nil {
+		t.Fatalf("cached set_mode = %v", r)
+	}
+	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"session/set_model","params":{"sessionId":%q,"modelId":"m2"}}`, ph))
+	if r := c3.next(); r["result"] == nil {
+		t.Fatalf("cached set_model = %v", r)
+	}
+	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":%q,"configId":"thinking_level","value":"high"}}`, ph))
+	r5 := c3.next()
+	if opts, _ := path(r5, "result", "configOptions").([]any); len(opts) != 1 || opts[0].(map[string]any)["currentValue"] != "high" {
+		t.Fatalf("cached set_config_option = %v", r5)
+	}
+
+	if b, err := os.ReadFile(spawnLog); err == nil {
+		t.Fatalf("daemon restart spawned kernel(s) before prompt:\n%s", b)
+	}
+
+	// First real prompt spawns one kernel and succeeds transparently.
+	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"hi"}]}}`, ph))
+	req := c3.next()
+	if req["method"] != "session/request_permission" || path(req, "params", "sessionId") != ph {
+		t.Fatalf("want permission request for %q, got %v", ph, req)
+	}
+	c3.send(`{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+	upd := c3.next()
+	if path(upd, "params", "sessionId") != ph {
+		t.Fatalf("update sessionId = %v, want %q", path(upd, "params", "sessionId"), ph)
+	}
+	if resp := c3.next(); path(resp, "result", "stopReason") != "end_turn" {
+		t.Fatalf("c3 prompt = %v", resp)
+	}
+	if code := c3.close(); code != 0 {
+		t.Fatalf("c3 exit code %d", code)
+	}
+
+	b, err := os.ReadFile(spawnLog)
+	if err != nil {
+		t.Fatalf("read spawnLog: %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(b)), "\n"); len(lines) != 1 {
+		t.Fatalf("spawned %d kernels on prompt, want 1: %q", len(lines), string(b))
 	}
 }

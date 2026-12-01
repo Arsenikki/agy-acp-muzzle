@@ -180,10 +180,17 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
     `session/new` answers (keyed by kernel build, 24 h TTL, next to the
     kernel state). It answers probes from that cache with a placeholder
     session id; nothing starts.
-  - **On first use:** the first request using the placeholder starts the
-    kernel, creates the real session and maps the ids in both directions.
-    The mapping is persisted (open mode), so `session/load` of a placeholder
-    after a restart still works.
+  - **On first prompt:** `session/load`, `session/resume`, and
+    mode/model/config settings (`session/set_mode`, `session/set_model`,
+    `session/set_config_option`) also answer from the cache when no kernel is
+    running, recording session state and settings for replay. Kernel startup
+    (and `session/new` materialization) waits until the first prompt or other
+    non-cached request, so daemon restarts with idle sessions spawn zero
+    kernels. Placeholder-to-real mappings are persisted (open mode), so
+    `session/load` of a placeholder after a restart still works.
+  - **Serialized starts:** concurrent muzzle processes sharing a cache
+    serialize kernel starts and restores one at a time (`flock` on
+    `*.start.lock`) while continuing to answer `session/cancel` immediately.
   - **Measured:** a probe took 0.0 s with no kernel, vs 13.5 s cold. The first
     prompt in a lazy session took 8.5 s (kernel start plus 1.8 s session
     creation). A placeholder loaded in a fresh process recalled the earlier

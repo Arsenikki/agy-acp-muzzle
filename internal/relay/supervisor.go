@@ -76,6 +76,7 @@ type Supervisor struct {
 
 	lazy             map[string]*lazySession // placeholder -> session
 	fillRelease      func()                  // held while this connection fills a cold cache
+	startRelease     func()                  // held while starting/restoring a kernel
 	realToLazy       map[string]string       // kernel session id -> placeholder
 	turns            map[string]*turn        // prompt request id -> turn
 	lastKernelOutput time.Time
@@ -104,8 +105,9 @@ type Supervisor struct {
 }
 
 type sessionRec struct {
-	params   json.RawMessage // session/new|load|resume params (without sessionId for new)
-	settings [][]byte        // forwarded set_mode / set_model / set_config_option lines
+	params        json.RawMessage // session/new|load|resume params (without sessionId for new)
+	settings      [][]byte        // forwarded set_mode / set_model / set_config_option lines
+	configOptions json.RawMessage // last known configOptions array, for lazy set_config_option
 }
 
 type pendingSession struct {
@@ -156,6 +158,7 @@ func (s *Supervisor) Run() error {
 	defer steerTicker.Stop()
 	defer s.stopKernel("client gone")
 	defer s.releaseFill()
+	defer s.releaseStart()
 
 	for {
 		// Client lines queued while the loop was blocked come first, in order.
@@ -253,19 +256,46 @@ func (s *Supervisor) fromClient(line []byte) error {
 		return s.toKernel(d.Forward)
 	}
 	// Decode params.sessionId once: params can be megabytes (images).
-	sid := sessionIDOf(env.Params)
+	clientSID := sessionIDOf(env.Params)
 	if env.Kind() == acp.KindRequest {
 		if handled, err := s.answerFromCache(env, d.Forward); handled {
 			return err
 		}
 		// While this request is handled the loop may block (lazy session,
 		// restore); a cancel for it is answered meanwhile (see cancel.go).
-		s.trigger = &trigger{id: env.ID, method: env.Method, session: sid}
+		s.trigger = &trigger{id: env.ID, method: env.Method, session: clientSID}
 		defer func() { s.trigger = nil }()
 	}
-	forward, env, sid, skip, err := s.mapToKernel(env, d.Forward, sid)
-	if skip || err != nil || s.trigger.isCancelled() {
-		return err
+	forward, env, sid, ls := s.resolvePlaceholder(env, d.Forward, clientSID)
+	if ls != nil && ls.real == "" {
+		switch {
+		case env.Kind() != acp.KindRequest:
+			return nil // e.g. session/cancel: nothing started yet
+		case env.Method == "session/load" || env.Method == "session/resume":
+			return s.replyError(env.ID, -32002, "agy-acp-muzzle: session "+clientSID+" was never used")
+		}
+	}
+	if env.Kind() == acp.KindRequest {
+		if handled, err := s.answerLazyRequest(env, forward, sid, ls); handled {
+			return err
+		}
+	}
+	if ls != nil && ls.real == "" {
+		if err := s.materialize(clientSID, ls); err != nil {
+			s.Log.Error("cannot create kernel session", "placeholder", clientSID, "err", err)
+			return s.replyError(env.ID, acp.CodeInternalError, "agy-acp-muzzle: cannot create session: "+err.Error())
+		}
+		if s.trigger.isCancelled() {
+			return nil
+		}
+		forward = withSessionID(forward, ls.real)
+		if mapped, err := acp.Parse(forward); err == nil {
+			env = mapped
+		}
+		sid = ls.real
+	}
+	if s.trigger.isCancelled() {
+		return nil
 	}
 	d.Forward = forward
 	id := string(env.ID)
@@ -344,6 +374,9 @@ func (s *Supervisor) track(env *acp.Envelope, forwarded []byte) {
 		_ = json.Unmarshal(env.Params, &p)
 		if rec := s.sessions[p.SessionID]; rec != nil {
 			rec.settings = append(rec.settings, forwarded)
+			if env.Method == "session/set_config_option" {
+				rec.configOptions = updatedConfigOptions(rec.configOptions, env.Params)
+			}
 		}
 	}
 }
@@ -382,18 +415,21 @@ func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 		id = string(env.ID) // a continuation's answer names the client's prompt
 		method := s.inflightClient[id]
 		delete(s.inflightClient, id)
-		if method == "initialize" && len(env.Result) > 0 && s.Cache != nil {
-			s.Cache.SaveInitialize(env.Result)
+		if method == "initialize" {
+			if len(env.Result) > 0 && s.Cache != nil {
+				s.Cache.SaveInitialize(env.Result)
+			}
+			s.releaseStart()
 		}
 		if p, ok := s.pending[id]; ok {
 			delete(s.pending, id)
 			if len(env.Result) > 0 {
 				s.rememberSession(p, env.Result)
-				if p.method == "session/new" && s.Cache != nil {
+				if s.Cache != nil && (p.method == "session/new" || hasSessionMetadata(env.Result)) {
 					s.Cache.SaveSessionNew(env.Result)
-					s.releaseFill()
 				}
 			}
+			s.releaseFill()
 		}
 		// The cache above keeps the kernel's full answer; the client gets it
 		// without the flat model list.
@@ -452,21 +488,36 @@ func (s *Supervisor) rememberSession(p pendingSession, result json.RawMessage) {
 	if _, seen := s.sessions[sid]; !seen {
 		s.order = append(s.order, sid)
 	}
-	s.sessions[sid] = &sessionRec{params: raw}
+	s.sessions[sid] = &sessionRec{
+		params:        raw,
+		configOptions: extractConfigOptions(result),
+	}
 }
 
 // startKernel starts a kernel and, if restore is set and the client had
 // initialized, replays the connection state into it.
 func (s *Supervisor) startKernel(restore bool) error {
+	if err := s.acquireStartLock(); err != nil {
+		return err
+	}
+	if s.trigger.isCancelled() {
+		s.releaseStart()
+		return nil
+	}
 	proc, err := s.Start()
 	if err != nil {
+		s.releaseStart()
 		return err
 	}
 	k := &kernelConn{proc: proc, lines: make(chan []byte), out: make(chan []byte, kernelQueue), done: make(chan struct{})}
 	go readLines(proc.Stdout, k.lines, k.done)
 	go s.writeLines(k)
 	s.k = k
-	if !restore || s.init == nil {
+	if !restore {
+		return nil // startRelease stays held until initialize completes in relay
+	}
+	if s.init == nil {
+		s.releaseStart()
 		return nil
 	}
 	started := time.Now()
@@ -474,6 +525,7 @@ func (s *Supervisor) startKernel(restore bool) error {
 		s.stopKernel("restore failed")
 		return err
 	}
+	s.releaseStart()
 	s.Log.Info("kernel restored", "sessions", len(s.sessions), "took", time.Since(started).Round(time.Millisecond))
 	return nil
 }
@@ -596,6 +648,7 @@ func (s *Supervisor) reset() {
 	clear(s.steers)
 	clear(s.turns)
 	s.releaseFill() // a kernel that died cannot fill the cache
+	s.releaseStart()
 	s.k = nil
 	clear(s.inflightClient)
 	clear(s.inflightKernel)
@@ -676,7 +729,10 @@ func (s *Supervisor) answerFromCache(env *acp.Envelope, forwarded []byte) (bool,
 		return true, s.replyResult(env.ID, initResult)
 	case env.Method == "session/new" && newResult != nil:
 		ph := newPlaceholder()
-		s.lazy[ph] = &lazySession{params: env.Params}
+		s.lazy[ph] = &lazySession{
+			params:        env.Params,
+			configOptions: extractConfigOptions(newResult),
+		}
 		s.Log.Debug("session answered from cache", "placeholder", ph)
 		if s.HideModelVariants {
 			newResult = withoutModelList(newResult)
@@ -686,13 +742,16 @@ func (s *Supervisor) answerFromCache(env *acp.Envelope, forwarded []byte) (bool,
 	return false, nil
 }
 
-// mapToKernel rewrites a client message naming a placeholder session to the
-// kernel's session id, creating the kernel session on first use. skip means
-// the message was fully handled (dropped or answered). ph is the message's
-// params.sessionId; the kernel session id is returned.
-func (s *Supervisor) mapToKernel(env *acp.Envelope, line []byte, ph string) ([]byte, *acp.Envelope, string, bool, error) {
+// resolvePlaceholder maps a client placeholder session id to its lazySession
+// (if created on this connection) or persisted kernel session id (if found in
+// s.Sessions). When a real kernel session id is already known, line, env, and
+// sid are rewritten to use it; otherwise they are returned unchanged.
+func (s *Supervisor) resolvePlaceholder(env *acp.Envelope, line []byte, ph string) ([]byte, *acp.Envelope, string, *lazySession) {
+	if ph == "" {
+		return line, env, ph, nil
+	}
 	ls, known := s.lazy[ph]
-	if !known && ph != "" && s.Sessions != nil {
+	if !known && s.Sessions != nil {
 		// A placeholder from an earlier connection (e.g. before a restart).
 		if real, ok := s.Sessions.Lookup(ph); ok {
 			ls = &lazySession{real: real}
@@ -700,27 +759,57 @@ func (s *Supervisor) mapToKernel(env *acp.Envelope, line []byte, ph string) ([]b
 			known = true
 		}
 	}
-	if !known {
-		return line, env, ph, false, nil
-	}
-	if ls.real == "" {
-		switch {
-		case env.Kind() != acp.KindRequest:
-			return nil, env, ph, true, nil // e.g. session/cancel: nothing started yet
-		case env.Method == "session/load" || env.Method == "session/resume":
-			return nil, env, ph, true, s.replyError(env.ID, -32002, "agy-acp-muzzle: session "+ph+" was never used")
-		}
-		if err := s.materialize(ph, ls); err != nil {
-			s.Log.Error("cannot create kernel session", "placeholder", ph, "err", err)
-			return nil, env, ph, true, s.replyError(env.ID, acp.CodeInternalError, "agy-acp-muzzle: cannot create session: "+err.Error())
-		}
+	if !known || ls.real == "" {
+		return line, env, ph, ls
 	}
 	line = withSessionID(line, ls.real)
-	mapped, err := acp.Parse(line)
-	if err != nil {
-		return line, env, ls.real, false, nil
+	if mapped, err := acp.Parse(line); err == nil {
+		env = mapped
 	}
-	return line, mapped, ls.real, false, nil
+	return line, env, ls.real, ls
+}
+
+// answerLazyRequest answers session/load, session/resume, and session setting
+// requests from the cache while no kernel is running, deferring kernel startup
+// until a request that genuinely needs the kernel (e.g. session/prompt) arrives.
+func (s *Supervisor) answerLazyRequest(env *acp.Envelope, forwarded []byte, sid string, ls *lazySession) (bool, error) {
+	if s.k != nil || s.Cache == nil {
+		return false, nil
+	}
+	_, newResult := s.Cache.Load()
+	if newResult == nil {
+		return false, nil
+	}
+	switch env.Method {
+	case "session/load", "session/resume":
+		if sid == "" {
+			return false, nil
+		}
+		s.rememberSession(pendingSession{method: env.Method, params: env.Params}, newResult)
+		s.Log.Debug("session restore answered from cache", "method", env.Method, "session", sid)
+		if s.HideModelVariants {
+			newResult = withoutModelList(newResult)
+		}
+		return true, s.replyResult(env.ID, newResult)
+	case "session/set_mode", "session/set_model", "session/set_config_option":
+		if ls != nil && ls.real == "" {
+			ls.settings = append(ls.settings, forwarded)
+			if env.Method == "session/set_config_option" {
+				ls.configOptions = updatedConfigOptions(ls.configOptions, env.Params)
+				return true, s.replyResult(env.ID, configOptionsResult(ls.configOptions))
+			}
+			return true, s.replyResult(env.ID, json.RawMessage(`{}`))
+		}
+		if rec := s.sessions[sid]; rec != nil {
+			rec.settings = append(rec.settings, forwarded)
+			if env.Method == "session/set_config_option" {
+				rec.configOptions = updatedConfigOptions(rec.configOptions, env.Params)
+				return true, s.replyResult(env.ID, configOptionsResult(rec.configOptions))
+			}
+			return true, s.replyResult(env.ID, json.RawMessage(`{}`))
+		}
+	}
+	return false, nil
 }
 
 // materialize creates the kernel session behind a placeholder.
@@ -728,6 +817,9 @@ func (s *Supervisor) materialize(ph string, ls *lazySession) error {
 	if s.k == nil {
 		if err := s.startKernel(true); err != nil {
 			return err
+		}
+		if s.trigger.isCancelled() {
+			return nil
 		}
 	}
 	started := time.Now()
@@ -753,6 +845,23 @@ func (s *Supervisor) materialize(ph string, ls *lazySession) error {
 	if s.Cache != nil {
 		s.Cache.SaveSessionNew(result)
 	}
+	for _, setting := range ls.settings {
+		mapped := withSessionID(setting, real)
+		res, err := s.call(mapped, true)
+		if err != nil {
+			s.Log.Warn("lazy setting not applied", "session", real, "err", err)
+			continue
+		}
+		if rec := s.sessions[real]; rec != nil {
+			rec.settings = append(rec.settings, mapped)
+			if opts := extractConfigOptions(res); len(opts) > 0 {
+				rec.configOptions = opts
+			} else if env, err := acp.Parse(mapped); err == nil && env.Method == "session/set_config_option" {
+				rec.configOptions = updatedConfigOptions(rec.configOptions, env.Params)
+			}
+		}
+	}
+	ls.settings = nil
 	s.Log.Info("kernel session created", "placeholder", ph, "session", real, "took", time.Since(started).Round(time.Millisecond))
 	return nil
 }
@@ -765,9 +874,86 @@ func (s *Supervisor) replyResult(id json.RawMessage, result json.RawMessage) err
 	return s.toClient.WriteLine(out)
 }
 
+func hasSessionMetadata(result json.RawMessage) bool {
+	var r struct {
+		Modes         json.RawMessage `json:"modes"`
+		Models        json.RawMessage `json:"models"`
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	if json.Unmarshal(result, &r) != nil {
+		return false
+	}
+	nonNull := func(raw json.RawMessage) bool {
+		t := bytes.TrimSpace(raw)
+		return len(t) > 0 && !bytes.Equal(t, []byte("null"))
+	}
+	return nonNull(r.Modes) || nonNull(r.Models) || nonNull(r.ConfigOptions)
+}
+
+func extractConfigOptions(result json.RawMessage) json.RawMessage {
+	var r struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	if json.Unmarshal(result, &r) != nil {
+		return nil
+	}
+	t := bytes.TrimSpace(r.ConfigOptions)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return nil
+	}
+	return t
+}
+
+func updatedConfigOptions(current, params json.RawMessage) json.RawMessage {
+	if len(current) == 0 {
+		return current
+	}
+	var p struct {
+		ConfigID string          `json:"configId"`
+		Value    json.RawMessage `json:"value"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.ConfigID == "" || len(p.Value) == 0 {
+		return current
+	}
+	var opts []map[string]json.RawMessage
+	if json.Unmarshal(current, &opts) != nil {
+		return current
+	}
+	for _, opt := range opts {
+		var id string
+		if json.Unmarshal(opt["id"], &id) == nil && id == p.ConfigID {
+			opt["currentValue"] = p.Value
+		}
+	}
+	out, err := json.Marshal(opts)
+	if err != nil {
+		return current
+	}
+	return out
+}
+
+func configOptionsResult(opts json.RawMessage) json.RawMessage {
+	t := bytes.TrimSpace(opts)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return json.RawMessage(`{}`)
+	}
+	out, err := json.Marshal(map[string]json.RawMessage{"configOptions": t})
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return out
+}
+
 // fillLockTimeout bounds how long a connection waits for another one to fill
 // an empty cache before starting its own kernel.
 const fillLockTimeout = 90 * time.Second
+
+// startLockTimeout and startLockPoll bound how long a connection waits for
+// another muzzle process to finish starting/restoring its kernel.
+const (
+	startLockTimeout = 90 * time.Second
+	startLockPoll    = 50 * time.Millisecond
+)
 
 // awaitCacheFill handles a cold cache: it takes the cache's fill lock (waiting
 // while another connection fills it), then re-reads the cache. If the cache is
@@ -797,5 +983,59 @@ func (s *Supervisor) releaseFill() {
 	if s.fillRelease != nil {
 		s.fillRelease()
 		s.fillRelease = nil
+	}
+}
+
+// acquireStartLock waits for the kernel start lock so concurrent muzzles start
+// kernels one at a time, while continuing to read client input for cancels.
+func (s *Supervisor) acquireStartLock() error {
+	l, ok := s.Cache.(StartLocker)
+	if !ok || s.startRelease != nil {
+		return nil
+	}
+	deadline := time.Now().Add(startLockTimeout)
+	for {
+		release, locked, err := l.TryLockStart()
+		if err != nil {
+			s.Log.Warn("start lock unavailable", "err", err)
+			return nil
+		}
+		if locked {
+			s.startRelease = release
+			return nil
+		}
+		if s.trigger.isCancelled() {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			s.Log.Warn("timed out waiting for start lock")
+			return nil
+		}
+		var clientCh chan []byte
+		if !s.clientClosed {
+			clientCh = s.clientCh
+		}
+		timer := time.NewTimer(startLockPoll)
+		select {
+		case line, ok := <-clientCh:
+			timer.Stop()
+			if !ok {
+				s.clientClosed = true
+				continue
+			}
+			s.readClient(line)
+			if s.trigger.isCancelled() {
+				return nil
+			}
+		case <-timer.C:
+		}
+	}
+}
+
+// releaseStart drops the kernel start lock, if held.
+func (s *Supervisor) releaseStart() {
+	if s.startRelease != nil {
+		s.startRelease()
+		s.startRelease = nil
 	}
 }

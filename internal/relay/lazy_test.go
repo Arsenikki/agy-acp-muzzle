@@ -76,3 +76,32 @@ func mustParams(t *testing.T, line []byte) json.RawMessage {
 	}
 	return m.Params
 }
+
+func TestFileCacheTryLockStart(t *testing.T) {
+	c := &FileCache{Path: filepath.Join(t.TempDir(), "sub", "cache.json"), Key: "k1", TTL: time.Hour}
+	release1, locked, err := c.TryLockStart()
+	if err != nil || !locked {
+		t.Fatalf("first TryLockStart = (%v, %v), want (true, nil)", locked, err)
+	}
+	// A second TryLockStart must fail immediately with locked=false, err=nil.
+	if r2, locked2, err2 := c.TryLockStart(); err2 != nil || locked2 {
+		if r2 != nil {
+			r2()
+		}
+		t.Fatalf("second TryLockStart while held = (%v, %v), want (false, nil)", locked2, err2)
+	}
+	// LockFill uses a separate lock file and must not deadlock while TryLockStart is held.
+	fillRel, err := c.LockFill(time.Second)
+	if err != nil {
+		release1()
+		t.Fatalf("LockFill while TryLockStart held: %v", err)
+	}
+	fillRel()
+
+	release1()
+	release3, locked3, err3 := c.TryLockStart()
+	if err3 != nil || !locked3 {
+		t.Fatalf("TryLockStart after release = (%v, %v), want (true, nil)", locked3, err3)
+	}
+	release3()
+}
