@@ -32,6 +32,12 @@ type CacheLocker interface {
 	LockFill(timeout time.Duration) (release func(), err error)
 }
 
+// StartLocker is implemented by caches that can serialise kernel starts
+// across processes, so concurrent agents do not spike memory together.
+type StartLocker interface {
+	TryLockStart() (release func(), locked bool, err error)
+}
+
 // SessionStore persists placeholder -> kernel session ids, so a client that
 // reconnects (e.g. after a daemon restart) can still session/load a
 // placeholder it was given.
@@ -42,8 +48,10 @@ type SessionStore interface {
 
 // lazySession is a session handed out from the cache.
 type lazySession struct {
-	params json.RawMessage // session/new params as forwarded (after policy)
-	real   string          // kernel session id once created
+	params        json.RawMessage // session/new params as forwarded (after policy)
+	real          string          // kernel session id once created
+	settings      [][]byte        // forwarded set_mode / set_model / set_config_option lines
+	configOptions json.RawMessage // last known configOptions array, for lazy set_config_option
 }
 
 // newPlaceholder returns a random UUIDv4-shaped id.
