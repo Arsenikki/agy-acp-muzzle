@@ -66,6 +66,7 @@ func run(args []string) int {
 	flatModels := fs.Bool("flat-models", false, "pass the kernel's flat per-thinking-level model list to the client (default: one model per family plus a thinking-level option)")
 	noCache := fs.Bool("no-cache", false, "always start the kernel for initialize and session/new (no probe fast path)")
 	idle := fs.Duration("idle-timeout", envDuration("AGY_ACP_MUZZLE_IDLE_TIMEOUT", 3*time.Minute), "stop the kernel after this long with nothing in flight; the next request restores it (0 disables)")
+	convRetention, convMaxBytes, convRetentionErr, convMaxBytesErr := registerConversationFlags(fs)
 	logFile := fs.String("log-file", os.Getenv("AGY_ACP_MUZZLE_LOG_FILE"), "append logs to this file instead of stderr (clients often discard stderr)")
 	login := fs.Bool("login", false, "log the kernel in interactively (consumer OAuth) on a headless machine, then exit")
 	showVersion := fs.Bool("version", false, "print version and exit")
@@ -95,6 +96,12 @@ func run(args []string) int {
 		logOut = f
 	}
 	log := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: level})).With("pid", os.Getpid())
+	if convRetentionErr != nil {
+		log.Warn("invalid AGY_ACP_MUZZLE_CONVERSATION_RETENTION, using default", "err", convRetentionErr, "default", defaultConversationRetention)
+	}
+	if convMaxBytesErr != nil {
+		log.Warn("invalid AGY_ACP_MUZZLE_CONVERSATION_MAX_BYTES, using default", "err", convMaxBytesErr)
+	}
 	startReaper(log)
 
 	argv, err := kernelArgv(*kernel, fs.Args())
@@ -103,7 +110,7 @@ func run(args []string) int {
 		return 2
 	}
 
-	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, additionalDirs: additionalDirs, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, autoContinue: *autoContinue, steerGrace: *steerGrace, steerWait: *steerWait, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
+	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, additionalDirs: additionalDirs, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, autoContinue: *autoContinue, steerGrace: *steerGrace, steerWait: *steerWait, convRetention: *convRetention, convMaxBytes: *convMaxBytes, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
 	if o.srcHome, err = sourceGeminiHome(); err != nil {
 		log.Error("cannot resolve the Gemini home", "err", err)
 		return 1
@@ -159,9 +166,16 @@ type options struct {
 	autoContinue   int           // continuations of a turn after harness crashes
 	steerGrace     time.Duration // hold a cancel back this long to see whether it steers
 	steerWait      time.Duration // longest wait for a safe point when steering
+	convRetention  time.Duration // delete inactive conversations older than this (0 disables)
+	convMaxBytes   int64         // cap conversation dir size in bytes (<=0 disables)
 	stdin          io.Reader     // client -> muzzle
 	stdout         io.Writer     // muzzle -> client
 }
+
+const (
+	defaultConversationRetention = 48 * time.Hour
+	conversationPruneInterval    = time.Hour
+)
 
 // serve starts the kernel, relays until its output ends and returns its exit
 // code.
@@ -245,13 +259,93 @@ func serve(log *slog.Logger, o options) (int, error) {
 	if o.cache {
 		s.Cache, s.Sessions = probeCache(log, o)
 	}
+	if !o.locked && o.srcHome != "" {
+		s.Live = &relay.LiveRegistry{Dir: filepath.Join(o.srcHome, "antigravity-acp", "agy-acp-muzzle", "live")}
+	}
 	if log.Enabled(ctx, slog.LevelDebug) {
 		s.FromClient = traced(log, s.FromClient)
 	}
-	if err := s.Run(); err != nil {
+
+	var (
+		pruneCancel context.CancelFunc
+		pruneDone   chan struct{}
+	)
+	if o.srcHome != "" && (o.convRetention > 0 || o.convMaxBytes > 0) {
+		pruneCtx, cancel := context.WithCancel(ctx)
+		pruneCancel = cancel
+		pruneDone = make(chan struct{})
+		liveDir := filepath.Join(o.srcHome, "antigravity-acp", "agy-acp-muzzle", "live")
+		pruner := &relay.Pruner{
+			Dir:       filepath.Join(o.srcHome, "antigravity-acp", "conversations"),
+			LockPath:  filepath.Join(o.srcHome, "antigravity-acp", "agy-acp-muzzle", "prune.lock"),
+			Retention: o.convRetention,
+			MaxBytes:  o.convMaxBytes,
+			LiveSessions: func() map[string]bool {
+				live := (&relay.LiveRegistry{Dir: liveDir}).Active()
+				for _, id := range s.LiveSessionIDs() {
+					live[id] = true
+				}
+				return live
+			},
+			Log: log,
+		}
+		go func() {
+			defer close(pruneDone)
+			pruner.RunOnce(pruneCtx)
+			ticker := time.NewTicker(conversationPruneInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-pruneCtx.Done():
+					return
+				case <-ticker.C:
+					pruner.RunOnce(pruneCtx)
+				}
+			}
+		}()
+	}
+
+	err := s.Run()
+	if pruneCancel != nil {
+		pruneCancel()
+		<-pruneDone
+	}
+	if err != nil {
 		return 1, err
 	}
 	return 0, nil
+}
+
+func registerConversationFlags(fs *flag.FlagSet) (ret *time.Duration, maxBytes *int64, retErr, maxErr error) {
+	retDef, retErr := parseEnvDuration("AGY_ACP_MUZZLE_CONVERSATION_RETENTION", defaultConversationRetention)
+	maxDef, maxErr := parseEnvInt64("AGY_ACP_MUZZLE_CONVERSATION_MAX_BYTES", 0)
+	ret = fs.Duration("conversation-retention", retDef, "delete inactive Antigravity conversation files older than this (0 disables)")
+	maxBytes = fs.Int64("conversation-max-bytes", maxDef, "cap total Antigravity conversation bytes on disk, deleting oldest inactive first (<=0 disables)")
+	return ret, maxBytes, retErr, maxErr
+}
+
+func parseEnvDuration(name string, def time.Duration) (time.Duration, error) {
+	v, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(v) == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil {
+		return def, err
+	}
+	return d, nil
+}
+
+func parseEnvInt64(name string, def int64) (int64, error) {
+	v, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(v) == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return def, err
+	}
+	return n, nil
 }
 
 // envDuration reads a duration from the environment, falling back to def.

@@ -4,6 +4,7 @@ import (
 	"flag"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestKernelArgv(t *testing.T) {
@@ -85,5 +86,55 @@ func TestResolveAdditionalDirs(t *testing.T) {
 	fs, l = parse("--additional-dirs", "")
 	if got := resolveAdditionalDirs(fs, l); len(got) != 0 {
 		t.Errorf("empty flag over env: %v", got)
+	}
+}
+
+func TestConversationFlags(t *testing.T) {
+	parse := func(args ...string) (time.Duration, int64, error, error) {
+		fs := flag.NewFlagSet("t", flag.ContinueOnError)
+		ret, maxBytes, retErr, maxErr := registerConversationFlags(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return *ret, *maxBytes, retErr, maxErr
+	}
+
+	// Clean defaults.
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_RETENTION", "")
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_MAX_BYTES", "")
+	ret, maxB, retErr, maxErr := parse()
+	if ret != 48*time.Hour || maxB != 0 || retErr != nil || maxErr != nil {
+		t.Fatalf("defaults = (%v, %d, %v, %v)", ret, maxB, retErr, maxErr)
+	}
+
+	// Valid env vars.
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_RETENTION", "12h")
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_MAX_BYTES", "1048576")
+	ret, maxB, retErr, maxErr = parse()
+	if ret != 12*time.Hour || maxB != 1048576 || retErr != nil || maxErr != nil {
+		t.Fatalf("env = (%v, %d, %v, %v)", ret, maxB, retErr, maxErr)
+	}
+
+	// Zero disables retention.
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_RETENTION", "0")
+	ret, _, retErr, _ = parse()
+	if ret != 0 || retErr != nil {
+		t.Fatalf("env 0 = (%v, %v)", ret, retErr)
+	}
+
+	// Flag overrides env.
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_RETENTION", "12h")
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_MAX_BYTES", "1048576")
+	ret, maxB, retErr, maxErr = parse("--conversation-retention", "0s", "--conversation-max-bytes", "2048")
+	if ret != 0 || maxB != 2048 || retErr != nil || maxErr != nil {
+		t.Fatalf("flags = (%v, %d, %v, %v)", ret, maxB, retErr, maxErr)
+	}
+
+	// Malformed env vars report parse errors while falling back to defaults.
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_RETENTION", "not-a-duration")
+	t.Setenv("AGY_ACP_MUZZLE_CONVERSATION_MAX_BYTES", "not-an-int")
+	ret, maxB, retErr, maxErr = parse()
+	if ret != 48*time.Hour || maxB != 0 || retErr == nil || maxErr == nil {
+		t.Fatalf("malformed = (%v, %d, %v, %v)", ret, maxB, retErr, maxErr)
 	}
 }

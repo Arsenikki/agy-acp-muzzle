@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Arsenikki/agy-acp-muzzle/internal/policy"
+	"github.com/Arsenikki/agy-acp-muzzle/internal/relay"
 	"github.com/Arsenikki/agy-acp-muzzle/internal/sandbox"
 )
 
@@ -567,5 +568,62 @@ func TestLazyRestoreEndToEnd(t *testing.T) {
 	}
 	if lines := strings.Split(strings.TrimSpace(string(b)), "\n"); len(lines) != 1 {
 		t.Fatalf("spawned %d kernels on prompt, want 1: %q", len(lines), string(b))
+	}
+}
+
+func TestServePrunesOldConversationsAndProtectsLive(t *testing.T) {
+	src := t.TempDir()
+	convDir := filepath.Join(src, "antigravity-acp", "conversations")
+	liveDir := filepath.Join(src, "antigravity-acp", "agy-acp-muzzle", "live")
+	oldTime := time.Now().Add(-72 * time.Hour)
+
+	writeOld := func(name string) {
+		p := filepath.Join(convDir, name)
+		writeFile(t, p, "data")
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeOld("s1.db")
+	writeOld("old-dead.db")
+
+	// Start c1 and open session s1 so s1 is registered as live.
+	c1 := startServe(t, options{srcHome: src})
+	c1.send(initLine)
+	_ = c1.next()
+	c1.send(newLine)
+	_ = c1.next()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !(&relay.LiveRegistry{Dir: liveDir}).Active()["s1"] {
+		if time.Now().After(deadline) {
+			t.Fatal("c1 did not register s1 as live")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Start c2 with pruning enabled; its startup pass must delete old-dead.db
+	// while sparing s1.db because c1 holds s1 live.
+	c2 := startServe(t, options{srcHome: src, convRetention: 24 * time.Hour})
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		_, err := os.Stat(filepath.Join(convDir, "old-dead.db"))
+		if os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("old-dead.db was not pruned on startup")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(convDir, "s1.db")); err != nil {
+		t.Fatalf("live session s1.db was deleted: %v", err)
+	}
+
+	if code := c2.close(); code != 0 {
+		t.Errorf("c2 exit code %d", code)
+	}
+	if code := c1.close(); code != 0 {
+		t.Errorf("c1 exit code %d", code)
 	}
 }
