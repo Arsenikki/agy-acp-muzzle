@@ -204,7 +204,9 @@ func TestLiveRegistryHelperProcess(t *testing.T) {
 	if err := os.WriteFile(os.Getenv("LIVE_HELPER_READY"), []byte("ok"), 0o600); err != nil {
 		os.Exit(3)
 	}
-	select {} // stay alive holding flock until killed
+	for {
+		time.Sleep(time.Second) // stay alive holding flock until killed without triggering Go's deadlock detector
+	}
 }
 
 func TestPrunerSizeCapOldestFirstAndLiveExceedingCap(t *testing.T) {
