@@ -124,6 +124,8 @@ A single run can then be locked with `paseo run --env AGY_LOCKDOWN=1 …`.
 | `--additional-dirs` | `AGY_ACP_MUZZLE_ADDITIONAL_DIRS` | | extra existing directories exposed to open sessions (`additionalDirectories`) |
 | `--flat-models` | | off | pass the kernel's flat per-thinking-level model list (default: one model per family plus a thinking-level option, like Claude in Paseo) |
 | `--no-cache` | | off | always start the kernel for probes |
+| `--conversation-retention` | `AGY_ACP_MUZZLE_CONVERSATION_RETENTION` | `48h` | delete inactive conversations in `$GEMINI_HOME/antigravity-acp/conversations` older than this (`0` disables) |
+| `--conversation-max-bytes` | `AGY_ACP_MUZZLE_CONVERSATION_MAX_BYTES` | | cap total conversation bytes on disk, deleting oldest inactive first |
 | `--sandbox-exec`, `--sandbox-ro`, `--sandbox-rw`, `--sandbox-port` | | | extend the locked Landlock rules |
 | `--no-sandbox` | | off | locked mode without Landlock (debugging only) |
 | `--login` | | | log the kernel in (consumer OAuth) on a headless machine, then exit |

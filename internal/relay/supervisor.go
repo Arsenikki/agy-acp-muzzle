@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Arsenikki/agy-acp-muzzle/internal/acp"
@@ -73,7 +75,12 @@ type Supervisor struct {
 	// (see lazy.go); Sessions persists the placeholder ids it hands out.
 	Cache    Cache
 	Sessions SessionStore
+	// Live, if set, registers active kernel session IDs across processes so
+	// concurrent conversation pruning never deletes a live session.
+	Live *LiveRegistry
 
+	liveMu           sync.Mutex
+	liveSnapshot     []string
 	lazy             map[string]*lazySession // placeholder -> session
 	fillRelease      func()                  // held while this connection fills a cold cache
 	startRelease     func()                  // held while starting/restoring a kernel
@@ -159,6 +166,9 @@ func (s *Supervisor) Run() error {
 	defer s.stopKernel("client gone")
 	defer s.releaseFill()
 	defer s.releaseStart()
+	if s.Live != nil {
+		defer func() { _ = s.Live.Close() }()
+	}
 
 	for {
 		// Client lines queued while the loop was blocked come first, in order.
@@ -492,6 +502,7 @@ func (s *Supervisor) rememberSession(p pendingSession, result json.RawMessage) {
 		params:        raw,
 		configOptions: extractConfigOptions(result),
 	}
+	s.syncLive()
 }
 
 // startKernel starts a kernel and, if restore is set and the client had
@@ -757,6 +768,7 @@ func (s *Supervisor) resolvePlaceholder(env *acp.Envelope, line []byte, ph strin
 			ls = &lazySession{real: real}
 			s.lazy[ph], s.realToLazy[real] = ls, ph
 			known = true
+			s.syncLive()
 		}
 	}
 	if !known || ls.real == "" {
@@ -1037,5 +1049,51 @@ func (s *Supervisor) releaseStart() {
 	if s.startRelease != nil {
 		s.startRelease()
 		s.startRelease = nil
+	}
+}
+
+// LiveSessionIDs returns a snapshot of all real kernel session IDs currently
+// held by this supervisor (active/idle sessions and materialized lazy
+// sessions). Safe for concurrent use.
+func (s *Supervisor) LiveSessionIDs() []string {
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	if len(s.liveSnapshot) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.liveSnapshot))
+	copy(out, s.liveSnapshot)
+	return out
+}
+
+func (s *Supervisor) liveSessionIDs() []string {
+	seen := make(map[string]bool, len(s.sessions)+len(s.lazy))
+	var ids []string
+	for sid := range s.sessions {
+		if sid != "" && !seen[sid] {
+			seen[sid] = true
+			ids = append(ids, sid)
+		}
+	}
+	for _, ls := range s.lazy {
+		if ls.real != "" && !seen[ls.real] {
+			seen[ls.real] = true
+			ids = append(ids, ls.real)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (s *Supervisor) syncLive() {
+	ids := s.liveSessionIDs()
+	s.liveMu.Lock()
+	s.liveSnapshot = ids
+	s.liveMu.Unlock()
+	if s.Live == nil || len(ids) == 0 {
+		return
+	}
+	if err := s.Live.Set(ids); err != nil {
+		s.Log.Warn("live session registry update failed", "err", err)
 	}
 }

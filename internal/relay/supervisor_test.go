@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type fakeKernels struct {
 
 	activeStarts    int
 	maxActiveStarts int
+	missingSessions map[string]bool // sessionIds whose load/prompt return a JSON-RPC error
 }
 
 func (f *fakeKernels) event(e string) {
@@ -122,6 +124,14 @@ func (f *fakeKernels) start() (*Process, error) {
 					"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "medium"}},
 				})
 			case "session/load", "session/resume":
+				sid, _ := m["params"].(map[string]any)["sessionId"].(string)
+				f.mu.Lock()
+				missing := f.missingSessions[sid]
+				f.mu.Unlock()
+				if missing {
+					send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32002, "message": "session not found"}})
+					continue
+				}
 				if m["method"] == "session/load" {
 					update("replayed history")
 				}
@@ -135,6 +145,14 @@ func (f *fakeKernels) start() (*Process, error) {
 					"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "medium"}},
 				})
 			case "session/prompt":
+				sid, _ := m["params"].(map[string]any)["sessionId"].(string)
+				f.mu.Lock()
+				missing := f.missingSessions[sid]
+				f.mu.Unlock()
+				if missing {
+					send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32002, "message": "session not found"}})
+					continue
+				}
 				if strings.HasPrefix(promptText(m), "size:") {
 					update(fmt.Sprint(len(promptText(m))))
 					reply(map[string]any{"stopReason": "end_turn"})
@@ -1329,4 +1347,85 @@ func TestHideModelVariants(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLazyRestoreMissingSessionFailsCleanly(t *testing.T) {
+	const (
+		phMissing = "11111111-1111-4111-8111-111111111111"
+		phHealthy = "22222222-2222-4222-8222-222222222222"
+	)
+	f := &fakeKernels{
+		missingSessions: map[string]bool{"s-gone": true},
+	}
+	cache := warmCache()
+	store := &memStore{m: map[string]string{
+		phMissing: "s-gone",
+		phHealthy: "s-ok",
+	}}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.Cache = cache
+		s.Sessions = store
+	})
+
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.response(1)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"` + phMissing + `","cwd":"/w1"}}`)
+	if r, _ := c.response(2); r["result"] == nil {
+		t.Fatalf("cached load missing: %v", r)
+	}
+	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"` + phHealthy + `","cwd":"/w2"}}`)
+	if r, _ := c.response(3); r["result"] == nil {
+		t.Fatalf("cached load healthy: %v", r)
+	}
+
+	// Prompting the missing session starts the kernel, tries session/load for
+	// both (s-gone fails cleanly with a warning, s-ok succeeds), and returns
+	// the kernel's JSON-RPC error for s-gone without crashing.
+	c.send(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"` + phMissing + `","prompt":[]}}`)
+	r4, _ := c.response(4)
+	if r4["error"] == nil {
+		t.Fatalf("expected JSON-RPC error for missing session, got %v", r4)
+	}
+
+	// The healthy session still works cleanly.
+	c.send(`{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"` + phHealthy + `","prompt":[]}}`)
+	r5, _ := c.response(5)
+	if r5["result"] == nil {
+		t.Fatalf("healthy session failed after missing session: %v", r5)
+	}
+}
+
+func TestSupervisorLiveRegistry(t *testing.T) {
+	liveDir := filepath.Join(t.TempDir(), "live")
+	f := &fakeKernels{}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.IdleTimeout = 50 * time.Millisecond
+		s.Live = &LiveRegistry{Dir: liveDir}
+	})
+
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+	c.response(2)
+
+	reader := &LiveRegistry{Dir: liveDir}
+	waitFor(t, func() bool {
+		return reader.Active()["s1"]
+	})
+
+	// Idle kernel shutdown must keep s1 registered as live.
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 1 })
+	if !reader.Active()["s1"] {
+		t.Fatal("s1 lost live protection after idle kernel shutdown")
+	}
+
+	// Closing the client removes the registration files cleanly.
+	_ = c.in.Close()
+	if err := <-c.done; err != nil {
+		t.Fatalf("supervisor exit: %v", err)
+	}
+	waitFor(t, func() bool {
+		entries, err := os.ReadDir(liveDir)
+		return err == nil && len(entries) == 0
+	})
 }
