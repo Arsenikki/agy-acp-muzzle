@@ -53,7 +53,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - run: npx --yes -p semantic-release@24 -p @semantic-release/exec@6 semantic-release
