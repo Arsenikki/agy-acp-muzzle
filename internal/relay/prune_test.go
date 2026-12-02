@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -301,5 +303,118 @@ func TestPrunerSkipsWhenLockHeld(t *testing.T) {
 	p.RunOnce(context.Background())
 	if _, err := os.Stat(filepath.Join(dir, "old.db")); err != nil {
 		t.Fatalf("pruner ran while lock held: %v", err)
+	}
+}
+
+func TestLiveRegistrySetWritesJSONBeforeLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("flock-based LiveRegistry is unix-only")
+	}
+	for i := 0; i < 50; i++ {
+		liveDir := t.TempDir()
+		reg := &LiveRegistry{Dir: liveDir}
+		done := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			done <- reg.Set([]string{"sess-1"})
+		}()
+
+		for {
+			entries, err := os.ReadDir(liveDir)
+			if err == nil {
+				sawLock := false
+				for _, e := range entries {
+					name := e.Name()
+					if !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".lock") {
+						sawLock = true
+						active := (&LiveRegistry{Dir: liveDir}).Active()
+						if !active["sess-1"] {
+							_ = reg.Close()
+							wg.Wait()
+							t.Fatalf("iter %d: saw lock %s before session was readable in Active(): %v", i, name, active)
+						}
+					}
+				}
+				if sawLock {
+					break
+				}
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("iter %d: Set failed: %v", i, err)
+				}
+				active := (&LiveRegistry{Dir: liveDir}).Active()
+				if !active["sess-1"] {
+					_ = reg.Close()
+					t.Fatalf("iter %d: session missing after Set: %v", i, active)
+				}
+				goto next
+			default:
+				runtime.Gosched()
+			}
+		}
+		if err := <-done; err != nil {
+			_ = reg.Close()
+			t.Fatalf("iter %d: Set failed: %v", i, err)
+		}
+	next:
+		wg.Wait()
+		if err := reg.Close(); err != nil {
+			t.Fatalf("iter %d: Close failed: %v", i, err)
+		}
+	}
+}
+
+func TestPrunerPartialRemoveLogsInfoAndWarning(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires unix non-root chmod enforcement")
+	}
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-72 * time.Hour)
+
+	writeSizedFile(t, filepath.Join(dir, "conv-partial.db"), 100, oldTime)
+	lockedDir := filepath.Join(dir, "conv-partial", "locked")
+	writeSizedFile(t, filepath.Join(lockedDir, "inner.db"), 200, oldTime)
+	for _, d := range []string{lockedDir, filepath.Join(dir, "conv-partial")} {
+		if err := os.Chtimes(d, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(lockedDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	p := &Pruner{
+		Dir:       dir,
+		Retention: 48 * time.Hour,
+		Log:       log,
+		Now:       func() time.Time { return now },
+	}
+	p.RunOnce(context.Background())
+
+	if _, err := os.Stat(filepath.Join(dir, "conv-partial.db")); !os.IsNotExist(err) {
+		t.Fatalf("conv-partial.db should have been deleted, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "conv-partial")); err != nil {
+		t.Fatalf("conv-partial dir should still exist after failed remove: %v", err)
+	}
+
+	out := logBuf.String()
+	if !strings.Contains(out, "level=INFO") || !strings.Contains(out, "deleted=0") || !strings.Contains(out, "freedBytes=100") {
+		t.Fatalf("expected INFO summary with deleted=0 freedBytes=100, got: %s", out)
+	}
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "failedGroups=1") {
+		t.Fatalf("expected WARN for failed group removal, got: %s", out)
+	}
+	if strings.Contains(out, "conv-partial") {
+		t.Fatalf("conversation ID leaked into log: %s", out)
 	}
 }

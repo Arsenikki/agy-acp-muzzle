@@ -24,31 +24,6 @@ func (r *LiveRegistry) Set(ids []string) error {
 	if r.closed {
 		return nil
 	}
-	if r.lockFile == nil {
-		if err := os.MkdirAll(r.Dir, 0o700); err != nil {
-			return err
-		}
-		if r.id == "" {
-			r.id = fmt.Sprintf("%d-%s", os.Getpid(), newPlaceholder())
-		}
-		f, err := os.CreateTemp(r.Dir, ".tmp-lock-*")
-		if err != nil {
-			return err
-		}
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			f.Close()
-			_ = os.Remove(f.Name())
-			return err
-		}
-		lockPath := filepath.Join(r.Dir, r.id+".lock")
-		if err := os.Rename(f.Name(), lockPath); err != nil {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			f.Close()
-			_ = os.Remove(f.Name())
-			return err
-		}
-		r.lockFile = f
-	}
 	if ids == nil {
 		ids = []string{}
 	}
@@ -56,7 +31,41 @@ func (r *LiveRegistry) Set(ids []string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(r.Dir, r.id+".json"), data)
+	if r.lockFile != nil {
+		return writeFileAtomic(filepath.Join(r.Dir, r.id+".json"), data)
+	}
+	if err := os.MkdirAll(r.Dir, 0o700); err != nil {
+		return err
+	}
+	if r.id == "" {
+		r.id = fmt.Sprintf("%d-%s", os.Getpid(), newPlaceholder())
+	}
+	f, err := os.CreateTemp(r.Dir, ".tmp-lock-*")
+	if err != nil {
+		return err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		_ = os.Remove(f.Name())
+		return err
+	}
+	jsonPath := filepath.Join(r.Dir, r.id+".json")
+	if err := writeFileAtomic(jsonPath, data); err != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+		_ = os.Remove(f.Name())
+		return err
+	}
+	lockPath := filepath.Join(r.Dir, r.id+".lock")
+	if err := os.Rename(f.Name(), lockPath); err != nil {
+		_ = os.Remove(jsonPath)
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+		_ = os.Remove(f.Name())
+		return err
+	}
+	r.lockFile = f
+	return nil
 }
 
 // Close releases the process's flock and removes its live registration files.

@@ -130,6 +130,7 @@ func (p *Pruner) RunOnce(ctx context.Context) {
 	var (
 		deleted    int
 		freed      int64
+		removeErrs int
 		totalBytes int64
 		remaining  []*convGroup
 	)
@@ -153,6 +154,8 @@ func (p *Pruner) RunOnce(ctx context.Context) {
 			freed += f
 			if ok {
 				deleted++
+			} else {
+				removeErrs++
 			}
 			continue
 		}
@@ -182,14 +185,19 @@ func (p *Pruner) RunOnce(ctx context.Context) {
 			totalBytes -= f
 			if ok {
 				deleted++
+			} else {
+				removeErrs++
 			}
 		}
 	}
 
-	if deleted > 0 {
+	if deleted > 0 || freed > 0 {
 		log.Info("pruned conversations", "deleted", deleted, "freedBytes", freed)
 	} else {
 		log.Debug("pruned conversations", "deleted", deleted, "freedBytes", freed)
+	}
+	if removeErrs > 0 {
+		log.Warn("conversation prune failed to remove some entries", "failedGroups", removeErrs)
 	}
 }
 
