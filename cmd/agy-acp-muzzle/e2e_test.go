@@ -542,6 +542,7 @@ func TestLazyRestoreEndToEnd(t *testing.T) {
 	if r := c3.next(); path(r, "result", "modes", "currentModeId") != "default" {
 		t.Fatalf("load = %v", r)
 	}
+	time.Sleep(1500 * time.Millisecond) // the replay kernel lingers 1 s, then stops
 	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":%q,"modeId":"default"}}`, ph))
 	if r := c3.next(); r["result"] == nil {
 		t.Fatalf("cached set_mode = %v", r)

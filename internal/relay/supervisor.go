@@ -46,6 +46,9 @@ type Supervisor struct {
 
 	// IdleTimeout stops an idle kernel; zero keeps it running.
 	IdleTimeout time.Duration
+	// ReplayLinger is how long a kernel started only for a session/load
+	// replay stays after answering it (default 1 s).
+	ReplayLinger time.Duration
 	// RestoreTimeout bounds each request of a restore (default 2 minutes).
 	RestoreTimeout time.Duration
 	Log            *slog.Logger
@@ -88,7 +91,11 @@ type Supervisor struct {
 	// session/load replays the history: the start lock stays held until the
 	// load is answered, and the kernel is then stopped unless something else
 	// is in flight (see replayed).
-	replayKernel     bool
+	replayKernel bool
+	// replayLinger is set once a replay kernel answered the load: it stays
+	// ReplayLinger longer (holding the start lock) for output the kernel sends
+	// after the answer, such as its slash commands, then stops.
+	replayLinger     bool
 	realToLazy       map[string]string // kernel session id -> placeholder
 	turns            map[string]*turn  // prompt request id -> turn
 	lastKernelOutput time.Time
@@ -145,6 +152,9 @@ func (s *Supervisor) Run() error {
 	}
 	if s.RestoreTimeout == 0 {
 		s.RestoreTimeout = 2 * time.Minute
+	}
+	if s.ReplayLinger == 0 {
+		s.ReplayLinger = time.Second
 	}
 	s.toClient = newLineWriter(s.ClientOut)
 	defer s.toClient.Close(5 * time.Second) // runs last: flush the final answers
@@ -215,7 +225,11 @@ func (s *Supervisor) Run() error {
 			}
 		case <-idle.C:
 			if s.idle() {
-				s.stopKernel("idle")
+				reason := "idle"
+				if s.replayLinger {
+					reason = "history replayed"
+				}
+				s.stopKernel(reason)
 			}
 		case now := <-watchdog.C:
 			// A tick is not activity: re-arming the idle timer on every
@@ -239,6 +253,10 @@ func (s *Supervisor) idle() bool {
 
 func (s *Supervisor) armIdle(t *time.Timer) {
 	t.Stop()
+	if s.replayLinger && s.idle() {
+		t.Reset(s.ReplayLinger)
+		return
+	}
 	if s.IdleTimeout > 0 && s.idle() {
 		t.Reset(s.IdleTimeout)
 		s.blockedBy = ""
@@ -381,6 +399,12 @@ func (s *Supervisor) fromClient(line []byte) error {
 	}
 	s.track(env, d.Forward)
 	s.inflightClient[id] = env.Method
+	if s.replayLinger && env.Method == "session/prompt" {
+		// A turn: the kernel is an ordinary one now. (Settings the client
+		// sends right after a load just pass; the linger then resumes.)
+		s.replayLinger = false
+		s.releaseStart()
+	}
 	return s.toKernel(d.Forward)
 }
 
@@ -494,8 +518,9 @@ func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 }
 
 // replayed ends a kernel started only to replay a client's session/load once
-// the load is answered: it is stopped at once unless something else is in
-// flight, so a restore storm never holds more than one kernel per start lock.
+// the load is answered: unless something else is in flight it lingers briefly
+// (see replayLinger, still holding the start lock) and is then stopped, so a
+// restore storm holds one replay kernel at a time.
 //
 // It runs from relay, possibly while the main loop is blocked handling
 // another client request (e.g. creating a lazy session through call), which
@@ -504,7 +529,7 @@ func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 func (s *Supervisor) replayed() {
 	s.replayKernel = false
 	if s.idle() && s.trigger == nil && len(s.steers) == 0 && len(s.draining) == 0 && len(s.held) == 0 {
-		s.stopKernel("history replayed")
+		s.replayLinger = true
 		return
 	}
 	s.releaseStart()
@@ -702,6 +727,7 @@ func (s *Supervisor) reset() {
 	s.releaseFill() // a kernel that died cannot fill the cache
 	s.releaseStart()
 	s.replayKernel = false
+	s.replayLinger = false
 	s.k = nil
 	clear(s.inflightClient)
 	clear(s.inflightKernel)
