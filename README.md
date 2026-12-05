@@ -39,7 +39,8 @@ resource and reliability gaps fixed on the way.
   from the cache without starting a kernel until the first prompt. A
   `session/load` starts a kernel only for its history replay and stops it
   once replayed; kernel starts are serialized one at a time, so a daemon
-  restart that loads every agent holds one kernel at a time.
+  restart that loads every agent replays them one after another instead of
+  starting every kernel at once.
 - **Clean workspaces:** `run_workflow` (which writes a skill file into the
   workspace) is disabled by default; any built-in can be disabled.
 - **Clean process tree:** the kernel and its per-session harnesses are

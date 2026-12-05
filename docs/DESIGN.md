@@ -194,9 +194,12 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
     no kernel running, the muzzle starts one for the replay, holds the start
     lock until the load is answered, and stops the kernel right away unless
     something else is in flight. A daemon restart that loads every agent thus
-    replays them one at a time, holding one kernel (about 450 MiB) instead of
-    one per agent. A replay waits up to 15 min for the start lock (other
-    starts 90 s); Paseo waits for `session/load` without a timeout.
+    replays them one after another, normally holding one replay kernel
+    (about 450 MiB) instead of one per agent. The lock is best effort: a
+    replay waits up to 15 min for it (other starts 90 s, so a prompt in
+    another agent may start beside a long replay queue), and a waiter whose
+    client goes away gives up instead of starting a kernel. Paseo waits for
+    `session/load` without a timeout.
   - **Serialized starts:** concurrent muzzle processes sharing a cache
     serialize kernel starts and restores one at a time (`flock` on
     `*.start.lock`) while continuing to answer `session/cancel` immediately.

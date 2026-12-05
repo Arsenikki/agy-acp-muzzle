@@ -496,9 +496,14 @@ func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 // replayed ends a kernel started only to replay a client's session/load once
 // the load is answered: it is stopped at once unless something else is in
 // flight, so a restore storm never holds more than one kernel per start lock.
+//
+// It runs from relay, possibly while the main loop is blocked handling
+// another client request (e.g. creating a lazy session through call), which
+// still needs the kernel; and a held cancel, drain or held prompt still has
+// work for it. The kernel then stays and idles out as usual.
 func (s *Supervisor) replayed() {
 	s.replayKernel = false
-	if s.idle() {
+	if s.idle() && s.trigger == nil && len(s.steers) == 0 && len(s.draining) == 0 && len(s.held) == 0 {
 		s.stopKernel("history replayed")
 		return
 	}
@@ -627,6 +632,9 @@ func (s *Supervisor) call(req []byte, passthrough bool) (json.RawMessage, error)
 		var clientCh chan []byte
 		if !s.clientClosed {
 			clientCh = s.clientCh
+		}
+		if s.k == nil {
+			return nil, errors.New("kernel stopped")
 		}
 		select {
 		case line, ok := <-clientCh:
@@ -1062,6 +1070,11 @@ func (s *Supervisor) acquireStartLock() error {
 		}
 		if s.trigger.isCancelled() {
 			return nil
+		}
+		if s.clientClosed {
+			// Nobody is left to use the kernel; don't start one (and hold up
+			// the other waiters) for nothing.
+			return errors.New("client gone")
 		}
 		if time.Now().After(deadline) {
 			s.Log.Warn("timed out waiting for start lock")

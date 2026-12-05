@@ -1389,19 +1389,25 @@ func TestLazyRestoreMissingSessionFailsCleanly(t *testing.T) {
 
 	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
 	c.response(1)
-	// session/load goes to the kernel (for the replay), so a session the
-	// kernel no longer has fails right there.
-	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"` + phMissing + `","cwd":"/w1"}}`)
-	if r, _ := c.response(2); r["error"] == nil {
-		t.Fatalf("load of a missing session: %v", r)
+	// session/resume is answered from the cache, so the missing session is
+	// only found out on restore; session/load goes to the kernel (for the
+	// replay), so a missing session fails right there.
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"` + phMissing + `","cwd":"/w1"}}`)
+	if r, _ := c.response(2); r["result"] == nil {
+		t.Fatalf("cached resume missing: %v", r)
 	}
 	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"` + phHealthy + `","cwd":"/w2"}}`)
 	if r, _ := c.response(3); r["result"] == nil {
 		t.Fatalf("load healthy: %v", r)
 	}
+	c.send(`{"jsonrpc":"2.0","id":9,"method":"session/load","params":{"sessionId":"s-gone","cwd":"/w1"}}`)
+	if r, _ := c.response(9); r["error"] == nil {
+		t.Fatalf("load of a missing session: %v", r)
+	}
 
-	// Prompting the missing session starts the kernel, restores the healthy
-	// one, and returns the kernel's JSON-RPC error for s-gone without crashing.
+	// Prompting the missing session starts the kernel, tries session/load for
+	// both (s-gone fails cleanly with a warning, s-ok succeeds), and returns
+	// the kernel's JSON-RPC error for s-gone without crashing.
 	c.send(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"` + phMissing + `","prompt":[]}}`)
 	r4, _ := c.response(4)
 	if r4["error"] == nil {
@@ -1512,5 +1518,73 @@ func TestLoadWithKernelRunningKeepsIt(t *testing.T) {
 	}
 	if started, stopped := f.counts(); started != 1 || stopped != 0 {
 		t.Fatalf("started %d stopped %d, want the running kernel kept", started, stopped)
+	}
+}
+
+// A prompt for a lazy session arriving while a replay load is in flight
+// creates the session through a passthrough call; the load's answer arrives
+// during it and must not stop the kernel under that call.
+func TestPromptDuringReplayKeepsKernel(t *testing.T) {
+	f := &fakeKernels{loadDelay: 300 * time.Millisecond}
+	c := runLazy(t, f, warmCache(), &memStore{m: map[string]string{}}, time.Hour)
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+	r, _ := c.response(2)
+	ph := placeholderOf(t, r)
+	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"s2","cwd":"/w"}}`)
+	time.Sleep(100 * time.Millisecond)
+	c.send(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
+	if r, _ := c.response(3); r["result"] == nil {
+		t.Fatalf("load: %v", r)
+	}
+	if r, _ := c.response(4); r["result"] == nil {
+		t.Fatalf("prompt: %v", r)
+	}
+	if started, _ := f.counts(); started != 1 {
+		t.Fatalf("started %d kernels, want 1", started)
+	}
+}
+
+// A client that goes away while waiting for the start lock must not start a
+// kernel once it gets the lock.
+func TestClosedClientWaitingForStartLockStartsNothing(t *testing.T) {
+	f := &fakeKernels{loadDelay: 500 * time.Millisecond}
+	cache := &FileCache{Path: filepath.Join(t.TempDir(), "cache.json"), Key: "k", TTL: time.Hour}
+	cache.SaveInitialize(json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}`))
+	cache.SaveSessionNew(json.RawMessage(`{"modes":{"currentModeId":"default"}}`))
+	c1 := runLazy(t, f, cache, nil, time.Hour)
+	c2 := runLazy(t, f, cache, nil, time.Hour)
+	for _, c := range []*testClient{c1, c2} {
+		c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+		c.response(1)
+	}
+	c1.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	time.Sleep(100 * time.Millisecond) // c1 holds the start lock
+	c2.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	time.Sleep(50 * time.Millisecond) // c2 waits for it
+	c2.in.Close()
+	<-c2.done
+	c1.response(2)
+	time.Sleep(200 * time.Millisecond)
+	if started, _ := f.counts(); started != 1 {
+		t.Fatalf("started %d kernels, want only the live client's", started)
+	}
+}
+
+// session/load on a cold cache fills it, replays and stops the replay kernel.
+func TestColdCacheLoadReplaysAndFills(t *testing.T) {
+	f := &fakeKernels{}
+	cache := &FileCache{Path: filepath.Join(t.TempDir(), "cache.json"), Key: "k", TTL: time.Hour}
+	c := runLazy(t, f, cache, nil, time.Hour)
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1) // cold: the kernel answered
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	r, notes := c.response(2)
+	if r["result"] == nil || len(notes) == 0 {
+		t.Fatalf("load: %v %v", r, notes)
+	}
+	if init, sn := cache.Load(); init == nil || sn == nil {
+		t.Fatalf("cache not filled: %s / %s", init, sn)
 	}
 }
