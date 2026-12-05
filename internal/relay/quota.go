@@ -27,8 +27,10 @@ import (
 
 // usageLimitPrefix starts the assistant text the kernel emits when the quota
 // is used up: "Usage Limit Reached\n\nYou have reached your current quota for
-// this period. Your limit will reset in 2 days, 12 hours."
-const usageLimitPrefix = "Usage Limit Reached"
+// this period. Your limit will reset in 2 days, 12 hours." The kernel sends it
+// in one chunk; matching heading and sentence together keeps model text that
+// merely opens with the heading from failing its turn.
+const usageLimitPrefix = "Usage Limit Reached\n\nYou have reached your current quota for this period."
 
 // quotaMessage words a quota error like the kernel's quota_errors.py.
 func quotaMessage(reset time.Time) string {
@@ -37,7 +39,7 @@ func quotaMessage(reset time.Time) string {
 	if r := reset.UTC().Truncate(time.Minute); r.Before(reset) {
 		reset = r.Add(time.Minute)
 	}
-	return usageLimitPrefix + "\n\nYou have reached your current quota for this period. Your limit will reset on " +
+	return usageLimitPrefix + " Your limit will reset on " +
 		reset.UTC().Format("Jan 2, 2006 15:04") + " UTC."
 }
 

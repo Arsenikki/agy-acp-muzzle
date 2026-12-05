@@ -210,6 +210,12 @@ func (f *fakeKernels) start() (*Process, error) {
 				case "usage-limit":
 					update(usageLimitText)
 					reply(map[string]any{"stopReason": "end_turn"})
+				case "usage-limit-heading":
+					update("Usage Limit Reached\n\nHere is the dialog copy you asked for.")
+					reply(map[string]any{"stopReason": "end_turn"})
+				case "work-then-hang":
+					update("working on it") // then silent
+
 				case "empty":
 					reply(map[string]any{"stopReason": "end_turn"})
 				case "flood":
@@ -1059,6 +1065,7 @@ func TestTurnGuard(t *testing.T) {
 		{"kernel-error", true, true},
 		{"usage-limit", true, true},
 		{"usage-limit", false, false},
+		{"usage-limit-heading", true, false},
 		{"late-error", true, true},
 		{"quoted-error", true, false},
 		{"empty", true, true},
@@ -1671,6 +1678,7 @@ func TestQuotaFailures(t *testing.T) {
 		{"empty turn, recorded quota", "empty", stored, "agy-acp-muzzle: turn ended without any output; the kernel recorded a quota error:\n" + stored},
 		{"empty turn, nothing recorded", "empty", "", "agy-acp-muzzle: turn ended without any output"},
 		{"silent turn, recorded quota", "hang", stored, "agy-acp-muzzle: turn timed out: no output from the kernel for 100ms; the kernel recorded a quota error:\n" + stored},
+		{"silent after output, recorded quota", "work-then-hang", stored, "agy-acp-muzzle: turn timed out: no output from the kernel for 100ms"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1696,7 +1704,7 @@ func TestQuotaFailures(t *testing.T) {
 			if e == nil || e["message"] != tc.want {
 				t.Fatalf("got %v, want message %q", r, tc.want)
 			}
-			if tc.quota != "" && !pluginQuotaRe.MatchString(e["message"].(string)) {
+			if strings.Contains(tc.want, "Usage Limit Reached") && !pluginQuotaRe.MatchString(e["message"].(string)) {
 				t.Fatalf("quota-resume plugin would not parse %q", e["message"])
 			}
 			if tc.prompt == "usage-limit" && !pluginQuotaRe.MatchString(e["message"].(string)) {
@@ -1704,8 +1712,15 @@ func TestQuotaFailures(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if tc.prompt != "usage-limit" && (len(asked) != 1 || asked[0] != "s1") {
-				t.Fatalf("QuotaError asked for %v, want the kernel session s1", asked)
+			switch tc.prompt {
+			case "usage-limit", "work-then-hang":
+				if len(asked) != 0 {
+					t.Fatalf("QuotaError consulted (%v) for a turn that had output", asked)
+				}
+			default:
+				if len(asked) != 1 || asked[0] != "s1" {
+					t.Fatalf("QuotaError asked for %v, want the kernel session s1", asked)
+				}
 			}
 		})
 	}

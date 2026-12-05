@@ -238,10 +238,17 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 		t.answered = true
 		failed = true
 		delete(s.inflightClient, t.client)
+		// A turn that produced output and then went silent is not explained by
+		// a quota error recorded earlier (e.g. for a model since switched away
+		// from); one that never produced any is.
+		var quota string
+		if !t.content {
+			quota = s.storedQuota(t.session)
+		}
 		s.Log.Warn("turn timed out", "session", t.session, "silentFor", now.Sub(s.lastKernelOutput).Round(time.Second))
 		cancel, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": t.session}})
 		_ = s.toKernel(cancel)
-		_ = s.replyError(json.RawMessage(t.client), CodeTurnFailed, "agy-acp-muzzle: turn timed out: no output from the kernel for "+s.TurnTimeout.String()+s.storedQuota(t.session))
+		_ = s.replyError(json.RawMessage(t.client), CodeTurnFailed, "agy-acp-muzzle: turn timed out: no output from the kernel for "+s.TurnTimeout.String()+quota)
 	}
 	return failed
 }
