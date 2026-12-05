@@ -35,9 +35,11 @@ resource and reliability gaps fixed on the way.
 - **Cheap when idle:** an idle kernel is stopped and transparently restored
   on the next prompt (about 4 MiB per idle agent instead of about 450 MiB).
   Client probes (`initialize`, `session/new`) as well as daemon-restart
-  restores (`session/load`, `session/resume`, and mode/model/config settings)
-  are answered from the cache without starting a kernel until the first
-  prompt, and concurrent kernel starts are serialized one at a time.
+  restores (`session/resume` and mode/model/config settings) are answered
+  from the cache without starting a kernel until the first prompt. A
+  `session/load` starts a kernel only for its history replay and stops it
+  once replayed; kernel starts are serialized one at a time, so a daemon
+  restart that loads every agent holds one kernel at a time.
 - **Clean workspaces:** `run_workflow` (which writes a skill file into the
   workspace) is disabled by default; any built-in can be disabled.
 - **Clean process tree:** the kernel and its per-session harnesses are

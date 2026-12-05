@@ -146,6 +146,15 @@ func fakeKernel(in io.Reader, out io.Writer) int {
 				"configOptions": []any{map[string]any{"id": "thinking_level", "currentValue": "medium"}},
 				"echo":          msg.Params,
 			})
+		case "session/load":
+			// Like the kernel: replay the history, then answer.
+			send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+				"sessionId": msg.Params["sessionId"], "update": map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": "replayed"}},
+			}})
+			reply(map[string]any{
+				"modes":         map[string]any{"currentModeId": "default"},
+				"configOptions": []any{map[string]any{"id": "thinking_level", "currentValue": "medium"}},
+			})
 		case "session/prompt":
 			send(map[string]any{"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": map[string]any{
 				"sessionId": "s1",
@@ -516,15 +525,22 @@ func TestLazyRestoreEndToEnd(t *testing.T) {
 		t.Fatalf("c2 exit code %d", code)
 	}
 
-	// 3. Simulate daemon restart: replay initialize, session/load, and settings;
-	// zero kernel processes may be spawned until session/prompt arrives.
+	// 3. Simulate daemon restart: replay initialize, session/load, and settings.
+	// session/load starts one kernel, only for the history replay (under the
+	// placeholder id); settings are answered from the cache.
 	_ = os.Remove(spawnLog)
 	c3 := startServe(t, options{srcHome: src, cache: true})
 	c3.send(initLine)
 	_ = c3.next()
+	if _, err := os.Stat(spawnLog); err == nil {
+		t.Fatal("initialize spawned a kernel")
+	}
 	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":%q,"cwd":"/home/user/project"}}`, ph))
+	if r := c3.next(); r["method"] != "session/update" || path(r, "params", "sessionId") != ph || path(r, "params", "update", "content", "text") != "replayed" {
+		t.Fatalf("want the history replay under the placeholder, got %v", r)
+	}
 	if r := c3.next(); path(r, "result", "modes", "currentModeId") != "default" {
-		t.Fatalf("cached load = %v", r)
+		t.Fatalf("load = %v", r)
 	}
 	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":%q,"modeId":"default"}}`, ph))
 	if r := c3.next(); r["result"] == nil {
@@ -540,11 +556,12 @@ func TestLazyRestoreEndToEnd(t *testing.T) {
 		t.Fatalf("cached set_config_option = %v", r5)
 	}
 
-	if b, err := os.ReadFile(spawnLog); err == nil {
-		t.Fatalf("daemon restart spawned kernel(s) before prompt:\n%s", b)
+	if b, _ := os.ReadFile(spawnLog); len(strings.Fields(string(b))) != 1 {
+		t.Fatalf("daemon restart spawned %q before the prompt, want only the replay kernel", b)
 	}
 
-	// First real prompt spawns one kernel and succeeds transparently.
+	// The replay kernel is gone; the first real prompt spawns one kernel and
+	// succeeds transparently.
 	c3.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"hi"}]}}`, ph))
 	req := c3.next()
 	if req["method"] != "session/request_permission" || path(req, "params", "sessionId") != ph {
@@ -566,8 +583,8 @@ func TestLazyRestoreEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read spawnLog: %v", err)
 	}
-	if lines := strings.Split(strings.TrimSpace(string(b)), "\n"); len(lines) != 1 {
-		t.Fatalf("spawned %d kernels on prompt, want 1: %q", len(lines), string(b))
+	if lines := strings.Split(strings.TrimSpace(string(b)), "\n"); len(lines) != 2 {
+		t.Fatalf("spawned %d kernels (replay + prompt), want 2: %q", len(lines), string(b))
 	}
 }
 
