@@ -261,6 +261,8 @@ func serve(log *slog.Logger, o options) (int, error) {
 	}
 	if !o.locked && o.srcHome != "" {
 		s.Live = &relay.LiveRegistry{Dir: filepath.Join(o.srcHome, "antigravity-acp", "agy-acp-muzzle", "live")}
+		convDir := filepath.Join(o.srcHome, "antigravity-acp", "conversations")
+		s.QuotaError = func(session string) string { return relay.StoredQuotaError(convDir, session, time.Now()) }
 	}
 	if log.Enabled(ctx, slog.LevelDebug) {
 		s.FromClient = traced(log, s.FromClient)

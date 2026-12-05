@@ -207,6 +207,9 @@ func (f *fakeKernels) start() (*Process, error) {
 				case "kernel-error":
 					update("Agent execution error: model output error: boom")
 					reply(map[string]any{"stopReason": "end_turn"})
+				case "usage-limit":
+					update(usageLimitText)
+					reply(map[string]any{"stopReason": "end_turn"})
 				case "empty":
 					reply(map[string]any{"stopReason": "end_turn"})
 				case "flood":
@@ -1054,6 +1057,8 @@ func TestTurnGuard(t *testing.T) {
 	}{
 		{"hello", true, false},
 		{"kernel-error", true, true},
+		{"usage-limit", true, true},
+		{"usage-limit", false, false},
 		{"late-error", true, true},
 		{"quoted-error", true, false},
 		{"empty", true, true},
@@ -1649,5 +1654,59 @@ func TestPromptDuringReplayLingerKeepsKernel(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	if started, stopped := f.counts(); started != 1 || stopped != 0 {
 		t.Fatalf("started %d stopped %d, want the kernel kept after a prompt", started, stopped)
+	}
+}
+
+// usageLimitText is the kernel's quota text (from its quota_errors.py).
+const usageLimitText = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 2 days, 12 hours."
+
+func TestQuotaFailures(t *testing.T) {
+	stored := quotaMessage(time.Date(2026, 12, 8, 6, 30, 57, 0, time.UTC))
+	cases := []struct {
+		name, prompt string
+		quota        string // what QuotaError reports for s1
+		want         string // the failure message
+	}{
+		{"kernel text", "usage-limit", "", "agy-acp-muzzle: kernel error: " + usageLimitText},
+		{"empty turn, recorded quota", "empty", stored, "agy-acp-muzzle: turn ended without any output; the kernel recorded a quota error:\n" + stored},
+		{"empty turn, nothing recorded", "empty", "", "agy-acp-muzzle: turn ended without any output"},
+		{"silent turn, recorded quota", "hang", stored, "agy-acp-muzzle: turn timed out: no output from the kernel for 100ms; the kernel recorded a quota error:\n" + stored},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeKernels{}
+			var (
+				mu    sync.Mutex
+				asked []string
+			)
+			c := runWith(t, f, func(s *Supervisor) {
+				s.TurnGuard = true
+				s.TurnTimeout = 100 * time.Millisecond
+				s.QuotaError = func(session string) string {
+					mu.Lock()
+					defer mu.Unlock()
+					asked = append(asked, session)
+					return tc.quota
+				}
+			})
+			openSession(c)
+			c.send(prompt(3, tc.prompt))
+			r, _ := c.response(3)
+			e, _ := r["error"].(map[string]any)
+			if e == nil || e["message"] != tc.want {
+				t.Fatalf("got %v, want message %q", r, tc.want)
+			}
+			if tc.quota != "" && !pluginQuotaRe.MatchString(e["message"].(string)) {
+				t.Fatalf("quota-resume plugin would not parse %q", e["message"])
+			}
+			if tc.prompt == "usage-limit" && !pluginQuotaRe.MatchString(e["message"].(string)) {
+				t.Fatalf("quota-resume plugin would not parse %q", e["message"])
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.prompt != "usage-limit" && (len(asked) != 1 || asked[0] != "s1") {
+				t.Fatalf("QuotaError asked for %v, want the kernel session s1", asked)
+			}
+		})
 	}
 }

@@ -83,7 +83,7 @@ func (s *Supervisor) observeUpdate(env *acp.Envelope) {
 			}
 			t.content = true
 			// The kernel's error text ends the turn, possibly after other text.
-			if strings.HasPrefix(strings.TrimSpace(text), kernelErrorPrefix) {
+			if trimmed := strings.TrimSpace(text); strings.HasPrefix(trimmed, kernelErrorPrefix) || strings.HasPrefix(trimmed, usageLimitPrefix) {
 				t.errText.Reset()
 				t.errText.WriteString(text)
 			} else if t.errText.Len() > 0 && t.errText.Len() < 512 {
@@ -150,7 +150,7 @@ func (s *Supervisor) finishTurn(env *acp.Envelope, line []byte) ([]byte, bool) {
 	case text != "":
 		msg = "kernel error: " + strings.TrimSpace(strings.TrimPrefix(text, kernelErrorPrefix))
 	case !t.content:
-		msg = "turn ended without any output"
+		msg = "turn ended without any output" + s.storedQuota(t.session)
 	default:
 		return line, false
 	}
@@ -241,9 +241,25 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 		s.Log.Warn("turn timed out", "session", t.session, "silentFor", now.Sub(s.lastKernelOutput).Round(time.Second))
 		cancel, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": t.session}})
 		_ = s.toKernel(cancel)
-		_ = s.replyError(json.RawMessage(t.client), CodeTurnFailed, "agy-acp-muzzle: turn timed out: no output from the kernel for "+s.TurnTimeout.String())
+		_ = s.replyError(json.RawMessage(t.client), CodeTurnFailed, "agy-acp-muzzle: turn timed out: no output from the kernel for "+s.TurnTimeout.String()+s.storedQuota(t.session))
 	}
 	return failed
+}
+
+// storedQuota explains a turn that failed without output by a quota error
+// the kernel recorded for its session (see quota.go). It returns "" or a
+// suffix for the failure message ending in the kernel's quota wording, so
+// clients that parse that wording for the reset time find it.
+func (s *Supervisor) storedQuota(session string) string {
+	if s.QuotaError == nil {
+		return ""
+	}
+	q := s.QuotaError(session)
+	if q == "" {
+		return ""
+	}
+	s.Log.Warn("turn failed on a recorded quota error", "session", session)
+	return "; the kernel recorded a quota error:\n" + q
 }
 
 // watchdogInterval is how often stalled turns and drains are checked.

@@ -25,6 +25,9 @@ resource and reliability gaps fixed on the way.
   - denied actions, kernel errors reported as text, and empty turns become
     JSON-RPC errors instead of quiet successes;
   - a watchdog cancels turns whose kernel goes silent;
+  - an exhausted model quota fails the turn with the kernel's "Usage Limit
+    Reached" text and reset time, also when the kernel recorded the quota
+    error in its conversation store but ended (or stalled) the turn silently;
   - a turn cut off by a crash of the kernel's harness is continued
     automatically (twice by default) before it fails;
   - steering a running turn (cancel + new prompt, as Paseo does) waits for

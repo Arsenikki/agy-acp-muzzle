@@ -222,6 +222,17 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   `--turn-timeout` (default 10 min) fails and cancels a turn whose kernel
   is silent that long. It doesn't fire while the kernel waits on the client
   (e.g. a permission prompt).
+- **Quota errors:** with the model quota used up, a fresh session's turn
+  ends with the kernel's text "Usage Limit Reached … Your limit will reset
+  in 2 days, 12 hours." and a successful `end_turn`; the turn guard fails it
+  like other kernel error text. A long session (1,700 steps) instead ended
+  every prompt at once with no output, the backend's 429 recorded only in
+  its conversation store (`quotaResetTimeStamp:2026-12-08T06:30:57Z`), and
+  earlier turns went silent until the watchdog fired. For a turn that ends
+  empty or times out, the muzzle (open sessions) scans the session's store
+  and write-ahead log for a reset still ahead and appends it in the
+  kernel's wording ("… reset on Dec 8, 2026 06:31 UTC."), so the failure
+  says why and clients can parse when to resume.
 - **Harness crashes:** mid-turn the kernel's harness process can die
   ("Agent execution error: Harness process exited unexpectedly (WS close
   code 1011)", seen during a long web search). `--auto-continue` (default 2)
