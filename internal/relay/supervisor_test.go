@@ -22,6 +22,7 @@ type fakeKernels struct {
 	initDelay  time.Duration      // delay before answering initialize (a slow kernel start)
 	startDelay time.Duration      // delay inside start() (a slow process spawn)
 	loadEmpty  bool               // session/load returns {} without modes/models/configOptions
+	loadDelay  time.Duration      // delay before answering session/load (a long replay)
 	// continueCrashes is how many continuation prompts crash the harness
 	// again after a "harness-crash" prompt did.
 	continueCrashes int
@@ -36,6 +37,8 @@ type fakeKernels struct {
 
 	activeStarts    int
 	maxActiveStarts int
+	alive           int // kernels started and not yet stopped
+	maxAlive        int
 	missingSessions map[string]bool // sessionIds whose load/prompt return a JSON-RPC error
 }
 
@@ -60,6 +63,8 @@ func (f *fakeKernels) start() (*Process, error) {
 	if f.activeStarts > f.maxActiveStarts {
 		f.maxActiveStarts = f.activeStarts
 	}
+	f.alive++
+	f.maxAlive = max(f.maxAlive, f.alive)
 	delay := f.startDelay
 	f.mu.Unlock()
 	if delay > 0 {
@@ -134,16 +139,24 @@ func (f *fakeKernels) start() (*Process, error) {
 				}
 				if m["method"] == "session/load" {
 					update("replayed history")
+					time.Sleep(f.loadDelay)
 				}
 				if f.loadEmpty {
 					reply(map[string]any{})
 					continue
 				}
+
 				reply(map[string]any{
 					"modes":         map[string]any{"currentModeId": "default"},
 					"models":        map[string]any{"currentModelId": "m-medium", "availableModels": []any{map[string]any{"modelId": "m-low"}, map[string]any{"modelId": "m-medium"}}},
 					"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "medium"}},
 				})
+				if m["method"] == "session/load" {
+					// Like the kernel: the slash commands follow the answer.
+					send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": sid, "update": map[string]any{"sessionUpdate": "available_commands_update"},
+					}})
+				}
 			case "session/prompt":
 				sid, _ := m["params"].(map[string]any)["sessionId"].(string)
 				f.mu.Lock()
@@ -262,6 +275,7 @@ func (f *fakeKernels) start() (*Process, error) {
 		<-done
 		f.mu.Lock()
 		f.stopped++
+		f.alive--
 		f.mu.Unlock()
 		return nil
 	}}, nil
@@ -647,27 +661,42 @@ func TestPlaceholderLoadAfterReconnect(t *testing.T) {
 		c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
 		c.response(1)
 		c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"` + ph + `","cwd":"/w"}}`)
-		r, _ := c.response(2)
+		r, notes := c.response(2)
 		if r["result"] == nil {
 			t.Fatalf("load: %v", r)
 		}
-		if started, _ := f.counts(); started != 0 {
-			t.Fatalf("lazy load started %d kernels, want 0", started)
+		// session/load must replay the history: a kernel is started for it,
+		// the replay reaches the client under the placeholder, and the kernel
+		// is stopped again once the load is answered.
+		if len(notes) == 0 || notes[0]["params"].(map[string]any)["sessionId"] != ph || !strings.Contains(fmt.Sprint(notes[0]), "replayed history") {
+			t.Fatalf("replay = %v", notes)
 		}
+		if got := f.methods(0); fmt.Sprint(got) != "[initialize session/load]" {
+			t.Fatalf("replay kernel got %v", got)
+		}
+		if p := f.message(0, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" {
+			t.Fatalf("load not mapped: %v", p)
+		}
+		// What the kernel sends right after the answer (its slash commands)
+		// still reaches the client; then the replay kernel stops.
+		if n := c.next(); !strings.Contains(fmt.Sprint(n), "available_commands_update") || n["params"].(map[string]any)["sessionId"] != ph {
+			t.Fatalf("want the commands update after the load, got %v", n)
+		}
+		waitFor(t, func() bool { started, stopped := f.counts(); return started == 1 && stopped == 1 })
 
 		// First real prompt triggers transparent restore using the real session ID.
 		c.send(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
-		r, notes := c.response(3)
+		r, notes = c.response(3)
 		if r["result"] == nil {
 			t.Fatalf("prompt after lazy load: %v", r)
 		}
-		if started, _ := f.counts(); started != 1 {
-			t.Fatalf("started %d kernels, want 1", started)
+		if started, _ := f.counts(); started != 2 {
+			t.Fatalf("started %d kernels, want 2", started)
 		}
-		if got := f.methods(0); fmt.Sprint(got) != "[initialize session/load session/prompt]" {
+		if got := f.methods(1); fmt.Sprint(got) != "[initialize session/load session/prompt]" {
 			t.Fatalf("restored kernel got %v", got)
 		}
-		if p := f.message(0, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" {
+		if p := f.message(1, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" {
 			t.Fatalf("load not mapped: %v", p)
 		}
 		for _, n := range notes {
@@ -782,11 +811,13 @@ func TestLazyRestoreStartup(t *testing.T) {
 		s.Cache = cache
 		s.Sessions = store
 		s.HideModelVariants = true
+		s.ReplayLinger = 20 * time.Millisecond
 	})
 
 	// Replay Paseo's startup sequence across N existing sessions (persisted
 	// placeholders + a real session id): initialize, load/resume, set_mode,
-	// set_model, set_config_option.
+	// set_model, set_config_option. Each load starts a kernel only for its
+	// history replay; resume and the settings start none.
 	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
 	c.response(1)
 
@@ -796,6 +827,7 @@ func TestLazyRestoreStartup(t *testing.T) {
 	if res2["models"] != nil || res2["configOptions"] == nil {
 		t.Fatalf("HideModelVariants on lazy load: %v", r2)
 	}
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 1 }) // the replay kernel lingered, then stopped
 
 	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"` + ph2 + `","cwd":"/w2"}}`)
 	r3, _ := c.response(3)
@@ -808,6 +840,7 @@ func TestLazyRestoreStartup(t *testing.T) {
 	if r, _ := c.response(4); r["result"] == nil {
 		t.Fatalf("real id load: %v", r)
 	}
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 2 })
 
 	c.send(`{"jsonrpc":"2.0","id":5,"method":"session/set_mode","params":{"sessionId":"` + ph1 + `","modeId":"default"}}`)
 	if r, _ := c.response(5); r["result"] == nil {
@@ -824,8 +857,8 @@ func TestLazyRestoreStartup(t *testing.T) {
 		t.Fatalf("set_config_option did not update matching option: %v", opts7)
 	}
 
-	if started, _ := f.counts(); started != 0 {
-		t.Fatalf("startup restore started %d kernels, want 0", started)
+	if started, stopped := f.counts(); started != 2 || stopped != 2 {
+		t.Fatalf("startup restore started %d and stopped %d kernels, want 2 replay kernels, both stopped", started, stopped)
 	}
 
 	// First real prompt starts the kernel, restores all 3 sessions and their
@@ -835,8 +868,8 @@ func TestLazyRestoreStartup(t *testing.T) {
 	if r8["result"] == nil {
 		t.Fatalf("prompt after lazy restore: %v", r8)
 	}
-	if started, _ := f.counts(); started != 1 {
-		t.Fatalf("started %d kernels, want 1", started)
+	if started, _ := f.counts(); started != 3 {
+		t.Fatalf("started %d kernels, want 3", started)
 	}
 	want := []string{
 		"initialize",
@@ -845,10 +878,11 @@ func TestLazyRestoreStartup(t *testing.T) {
 		"session/load",
 		"session/prompt",
 	}
-	if got := f.methods(0); fmt.Sprint(got) != fmt.Sprint(want) {
+	if got := f.methods(2); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("kernel got %v, want %v", got, want)
 	}
-	if len(notes) == 0 || notes[0]["params"].(map[string]any)["sessionId"] != ph1 {
+	// (Earlier notes are the loads' trailing commands updates.)
+	if len(notes) == 0 || notes[len(notes)-1]["params"].(map[string]any)["sessionId"] != ph1 {
 		t.Fatalf("prompt update not mapped to placeholder: %v", notes)
 	}
 }
@@ -898,8 +932,8 @@ func TestColdCacheRestoreFilledOnce(t *testing.T) {
 
 	c2.response(1)
 	c3.response(1)
-	c2.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s2","cwd":"/w2"}}`)
-	c3.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s3","cwd":"/w3"}}`)
+	c2.send(`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s2","cwd":"/w2"}}`)
+	c3.send(`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s3","cwd":"/w3"}}`)
 	if r, _ := c2.response(2); r["result"] == nil {
 		t.Fatalf("c2 load: %v", r)
 	}
@@ -926,7 +960,7 @@ func TestConcurrentStartCap(t *testing.T) {
 	for _, c := range []*testClient{c1, c2, c3} {
 		c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
 		c.response(1)
-		c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+		c.send(`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s1","cwd":"/w"}}`)
 		c.response(2)
 	}
 	if started, _ := f.counts(); started != 0 {
@@ -1369,13 +1403,20 @@ func TestLazyRestoreMissingSessionFailsCleanly(t *testing.T) {
 
 	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
 	c.response(1)
-	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"` + phMissing + `","cwd":"/w1"}}`)
+	// session/resume is answered from the cache, so the missing session is
+	// only found out on restore; session/load goes to the kernel (for the
+	// replay), so a missing session fails right there.
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"` + phMissing + `","cwd":"/w1"}}`)
 	if r, _ := c.response(2); r["result"] == nil {
-		t.Fatalf("cached load missing: %v", r)
+		t.Fatalf("cached resume missing: %v", r)
 	}
 	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"` + phHealthy + `","cwd":"/w2"}}`)
 	if r, _ := c.response(3); r["result"] == nil {
-		t.Fatalf("cached load healthy: %v", r)
+		t.Fatalf("load healthy: %v", r)
+	}
+	c.send(`{"jsonrpc":"2.0","id":9,"method":"session/load","params":{"sessionId":"s-gone","cwd":"/w1"}}`)
+	if r, _ := c.response(9); r["error"] == nil {
+		t.Fatalf("load of a missing session: %v", r)
 	}
 
 	// Prompting the missing session starts the kernel, tries session/load for
@@ -1428,4 +1469,185 @@ func TestSupervisorLiveRegistry(t *testing.T) {
 		entries, err := os.ReadDir(liveDir)
 		return err == nil && len(entries) == 0
 	})
+}
+
+// A daemon restart loads every agent's session at once. Each load needs a
+// kernel for its history replay, but kernels must run one at a time and stop
+// once replayed, so the storm never holds more than one.
+func TestRestoreStormReplaysOneKernelAtATime(t *testing.T) {
+	f := &fakeKernels{startDelay: 30 * time.Millisecond, initDelay: 60 * time.Millisecond, loadDelay: 100 * time.Millisecond}
+	cache := &FileCache{Path: filepath.Join(t.TempDir(), "cache.json"), Key: "k", TTL: time.Hour}
+	cache.SaveInitialize(json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}`))
+	cache.SaveSessionNew(json.RawMessage(`{"modes":{"currentModeId":"default"}}`))
+
+	var clients []*testClient
+	for range 4 {
+		c := runLazy(t, f, cache, nil, time.Hour) // a long idle timeout must not keep replay kernels
+		c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+		c.response(1)
+		clients = append(clients, c)
+	}
+	for _, c := range clients {
+		c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	}
+	for i, c := range clients {
+		r, notes := c.response(2)
+		if r["result"] == nil {
+			t.Fatalf("client %d load: %v", i, r)
+		}
+		if len(notes) == 0 || !strings.Contains(fmt.Sprint(notes), "replayed history") {
+			t.Fatalf("client %d got no history replay: %v", i, notes)
+		}
+	}
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 4 })
+	f.mu.Lock()
+	maxAlive := f.maxAlive
+	f.mu.Unlock()
+	if maxAlive != 1 {
+		t.Fatalf("%d kernels alive at once during the restore storm, want 1", maxAlive)
+	}
+
+	// The sessions stay usable: a prompt restores the kernel as usual.
+	clients[0].send(prompt(3, "hello"))
+	if r, _ := clients[0].response(3); r["result"] == nil {
+		t.Fatalf("prompt after replay: %v", r)
+	}
+}
+
+// A kernel already running (e.g. another session's turn) is not stopped by a
+// session/load on the same connection.
+func TestLoadWithKernelRunningKeepsIt(t *testing.T) {
+	f := &fakeKernels{}
+	c := runLazy(t, f, warmCache(), &memStore{m: map[string]string{}}, time.Hour)
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+	r, _ := c.response(2)
+	ph := placeholderOf(t, r)
+	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
+	c.response(3)
+	c.send(`{"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":"s2","cwd":"/w"}}`)
+	if r, notes := c.response(4); r["result"] == nil || len(notes) == 0 {
+		t.Fatalf("load: %v %v", r, notes)
+	}
+	if started, stopped := f.counts(); started != 1 || stopped != 0 {
+		t.Fatalf("started %d stopped %d, want the running kernel kept", started, stopped)
+	}
+}
+
+// A prompt for a lazy session arriving while a replay load is in flight
+// creates the session through a passthrough call; the load's answer arrives
+// during it and must not stop the kernel under that call.
+func TestPromptDuringReplayKeepsKernel(t *testing.T) {
+	f := &fakeKernels{loadDelay: 300 * time.Millisecond}
+	c := runLazy(t, f, warmCache(), &memStore{m: map[string]string{}}, time.Hour)
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+	r, _ := c.response(2)
+	ph := placeholderOf(t, r)
+	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"s2","cwd":"/w"}}`)
+	time.Sleep(100 * time.Millisecond)
+	c.send(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
+	if r, _ := c.response(3); r["result"] == nil {
+		t.Fatalf("load: %v", r)
+	}
+	if r, _ := c.response(4); r["result"] == nil {
+		t.Fatalf("prompt: %v", r)
+	}
+	if started, _ := f.counts(); started != 1 {
+		t.Fatalf("started %d kernels, want 1", started)
+	}
+}
+
+// A client that goes away while waiting for the start lock must not start a
+// kernel once it gets the lock.
+func TestClosedClientWaitingForStartLockStartsNothing(t *testing.T) {
+	f := &fakeKernels{loadDelay: 500 * time.Millisecond}
+	cache := &FileCache{Path: filepath.Join(t.TempDir(), "cache.json"), Key: "k", TTL: time.Hour}
+	cache.SaveInitialize(json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}`))
+	cache.SaveSessionNew(json.RawMessage(`{"modes":{"currentModeId":"default"}}`))
+	c1 := runLazy(t, f, cache, nil, time.Hour)
+	c2 := runLazy(t, f, cache, nil, time.Hour)
+	for _, c := range []*testClient{c1, c2} {
+		c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+		c.response(1)
+	}
+	c1.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	time.Sleep(100 * time.Millisecond) // c1 holds the start lock
+	c2.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	time.Sleep(50 * time.Millisecond) // c2 waits for it
+	c2.in.Close()
+	<-c2.done
+	c1.response(2)
+	time.Sleep(200 * time.Millisecond)
+	if started, _ := f.counts(); started != 1 {
+		t.Fatalf("started %d kernels, want only the live client's", started)
+	}
+}
+
+// session/load on a cold cache fills it, replays and stops the replay kernel.
+func TestColdCacheLoadReplaysAndFills(t *testing.T) {
+	f := &fakeKernels{}
+	cache := &FileCache{Path: filepath.Join(t.TempDir(), "cache.json"), Key: "k", TTL: time.Hour}
+	c := runLazy(t, f, cache, nil, time.Hour)
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1) // cold: the kernel answered
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	r, notes := c.response(2)
+	if r["result"] == nil || len(notes) == 0 {
+		t.Fatalf("load: %v %v", r, notes)
+	}
+	if init, sn := cache.Load(); init == nil || sn == nil {
+		t.Fatalf("cache not filled: %s / %s", init, sn)
+	}
+}
+
+// Paseo sends mode/model/config settings right after a load. During the
+// replay kernel's linger they go to the kernel, and it still stops after.
+func TestSettingsDuringReplayLingerStillStop(t *testing.T) {
+	f := &fakeKernels{}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.Cache = warmCache()
+		s.IdleTimeout = time.Hour
+		s.ReplayLinger = 200 * time.Millisecond
+	})
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	c.response(2)
+	c.send(`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"s1","modeId":"default"}}`)
+	c.response(3)
+	if got := f.methods(0); fmt.Sprint(got) != "[initialize session/load session/set_mode]" {
+		t.Fatalf("kernel got %v", got)
+	}
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 1 })
+
+	// The setting is restored with the session on the next prompt.
+	c.send(prompt(4, "hello"))
+	c.response(4)
+	if got := f.methods(1); fmt.Sprint(got) != "[initialize session/load session/set_mode session/prompt]" {
+		t.Fatalf("restored kernel got %v", got)
+	}
+}
+
+// A prompt during the linger turns the replay kernel into an ordinary one,
+// kept for the idle timeout.
+func TestPromptDuringReplayLingerKeepsKernel(t *testing.T) {
+	f := &fakeKernels{}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.Cache = warmCache()
+		s.IdleTimeout = time.Hour
+		s.ReplayLinger = 200 * time.Millisecond
+	})
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c.response(1)
+	c.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/w"}}`)
+	c.response(2)
+	c.send(prompt(3, "hello"))
+	c.response(3)
+	time.Sleep(400 * time.Millisecond)
+	if started, stopped := f.counts(); started != 1 || stopped != 0 {
+		t.Fatalf("started %d stopped %d, want the kernel kept after a prompt", started, stopped)
+	}
 }
