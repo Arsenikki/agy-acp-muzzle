@@ -61,6 +61,10 @@ type Supervisor struct {
 	// AutoContinue is how often a turn the kernel's harness crashed in is
 	// continued before the crash reaches the client (zero disables).
 	AutoContinue int
+	// QuotaError, if set, returns the kernel's quota error recorded for a
+	// kernel session (see StoredQuotaError), to explain turns that end
+	// without output or time out.
+	QuotaError func(session string) string
 
 	// SteerGrace holds a cancel back from the kernel this long: a prompt
 	// within it steers, cancelling the turn only at the next safe point (no
