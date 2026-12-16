@@ -49,6 +49,7 @@ type SessionStore interface {
 // lazySession is a session handed out from the cache.
 type lazySession struct {
 	params        json.RawMessage // session/new params as forwarded (after policy)
+	cachedResult  json.RawMessage // cached session/new result returned to the client
 	real          string          // kernel session id once created
 	settings      [][]byte        // forwarded set_mode / set_model / set_config_option lines
 	configOptions json.RawMessage // last known configOptions array, for lazy set_config_option
@@ -101,6 +102,119 @@ func withResultSessionID(result json.RawMessage, id string) json.RawMessage {
 	r["sessionId"], _ = json.Marshal(id)
 	out, _ := json.Marshal(r)
 	return out
+}
+
+// defaultSessionNewMetadata normalizes a session/load or session/resume result
+// before using it to seed a cold session/new cache: restored sessions carry
+// their own persisted mode (e.g. "yolo"), whereas a fresh session/new starts in
+// the default mode ("default").
+func defaultSessionNewMetadata(result json.RawMessage) json.RawMessage {
+	var r map[string]json.RawMessage
+	if json.Unmarshal(result, &r) != nil {
+		return result
+	}
+	changed := false
+	if modesRaw, ok := r["modes"]; ok {
+		var modes map[string]json.RawMessage
+		if json.Unmarshal(modesRaw, &modes) == nil && len(modes) > 0 {
+			if _, hasCur := modes["currentModeId"]; hasCur {
+				modes["currentModeId"], _ = json.Marshal(defaultModeID(modes["availableModes"]))
+				if encoded, err := json.Marshal(modes); err == nil {
+					r["modes"] = encoded
+					changed = true
+				}
+			}
+		}
+	}
+	if optsRaw, ok := r["configOptions"]; ok {
+		var opts []map[string]json.RawMessage
+		if json.Unmarshal(optsRaw, &opts) == nil && len(opts) > 0 {
+			optsChanged := false
+			for _, opt := range opts {
+				var id, category string
+				_ = json.Unmarshal(opt["id"], &id)
+				_ = json.Unmarshal(opt["category"], &category)
+				if id == "mode" || category == "mode" {
+					if _, hasCur := opt["currentValue"]; hasCur {
+						opt["currentValue"], _ = json.Marshal(defaultModeOptionValue(opt["options"]))
+						optsChanged = true
+					}
+				}
+			}
+			if optsChanged {
+				if encoded, err := json.Marshal(opts); err == nil {
+					r["configOptions"] = encoded
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return result
+	}
+	out, err := json.Marshal(r)
+	if err != nil {
+		return result
+	}
+	return out
+}
+
+func defaultModeID(availRaw json.RawMessage) string {
+	var avail []struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(availRaw, &avail) != nil || len(avail) == 0 {
+		return "default"
+	}
+	first := ""
+	for _, m := range avail {
+		if m.ID == "default" {
+			return "default"
+		}
+		if first == "" && m.ID != "" {
+			first = m.ID
+		}
+	}
+	if first != "" {
+		return first
+	}
+	return "default"
+}
+
+func defaultModeOptionValue(optsRaw json.RawMessage) string {
+	var opts []struct {
+		Value   string `json:"value"`
+		Options []struct {
+			Value string `json:"value"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(optsRaw, &opts) != nil || len(opts) == 0 {
+		return "default"
+	}
+	first := ""
+	for _, o := range opts {
+		if o.Value != "" {
+			if o.Value == "default" {
+				return "default"
+			}
+			if first == "" {
+				first = o.Value
+			}
+			continue
+		}
+		for _, sub := range o.Options {
+			if sub.Value == "default" {
+				return "default"
+			}
+			if first == "" && sub.Value != "" {
+				first = sub.Value
+			}
+		}
+	}
+	if first != "" {
+		return first
+	}
+	return "default"
 }
 
 // FileCache is a Cache in one JSON file. Entries expire after TTL and are

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -479,8 +480,14 @@ func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 			delete(s.pending, id)
 			if len(env.Result) > 0 {
 				s.rememberSession(p, env.Result)
-				if s.Cache != nil && (p.method == "session/new" || hasSessionMetadata(env.Result)) {
-					s.Cache.SaveSessionNew(env.Result)
+				if s.Cache != nil {
+					if p.method == "session/new" {
+						s.Cache.SaveSessionNew(env.Result)
+					} else if hasSessionMetadata(env.Result) {
+						if _, existing := s.Cache.Load(); existing == nil {
+							s.Cache.SaveSessionNew(defaultSessionNewMetadata(env.Result))
+						}
+					}
 				}
 			}
 			s.releaseFill()
@@ -814,6 +821,7 @@ func (s *Supervisor) answerFromCache(env *acp.Envelope, forwarded []byte) (bool,
 		ph := newPlaceholder()
 		s.lazy[ph] = &lazySession{
 			params:        env.Params,
+			cachedResult:  newResult,
 			configOptions: extractConfigOptions(newResult),
 		}
 		s.Log.Debug("session answered from cache", "placeholder", ph)
@@ -931,12 +939,11 @@ func (s *Supervisor) materialize(ph string, ls *lazySession) error {
 	if s.Cache != nil {
 		s.Cache.SaveSessionNew(result)
 	}
-	for _, setting := range ls.settings {
-		mapped := withSessionID(setting, real)
+	applySetting := func(mapped []byte) {
 		res, err := s.call(mapped, true)
 		if err != nil {
 			s.Log.Warn("lazy setting not applied", "session", real, "err", err)
-			continue
+			return
 		}
 		if rec := s.sessions[real]; rec != nil {
 			rec.settings = append(rec.settings, mapped)
@@ -947,9 +954,193 @@ func (s *Supervisor) materialize(ph string, ls *lazySession) error {
 			}
 		}
 	}
+	for _, setting := range s.reconciledSettings(real, ls.cachedResult, result, ls.settings) {
+		applySetting(setting)
+	}
+	for _, setting := range ls.settings {
+		applySetting(withSessionID(setting, real))
+	}
 	ls.settings = nil
+	ls.cachedResult = nil
 	s.Log.Info("kernel session created", "placeholder", ph, "session", real, "took", time.Since(started).Round(time.Millisecond))
 	return nil
+}
+
+// reconciledSettings builds setting requests for any initial state (mode, model,
+// configOptions) that differed between the cached session/new result returned to
+// the client and the kernel's real session/new result, unless the client already
+// set that option explicitly. Any synthesized request is filtered through
+// FromClient so policy invariants (such as locked mode) still hold.
+func (s *Supervisor) reconciledSettings(real string, cachedResult, realResult json.RawMessage, clientSettings [][]byte) [][]byte {
+	if len(cachedResult) == 0 {
+		return nil
+	}
+	type configOpt struct {
+		ID           string          `json:"id"`
+		Category     string          `json:"category"`
+		CurrentValue json.RawMessage `json:"currentValue"`
+	}
+	var cachedOpts, realOpts []configOpt
+	if raw := extractConfigOptions(cachedResult); len(raw) > 0 {
+		_ = json.Unmarshal(raw, &cachedOpts)
+	}
+	if raw := extractConfigOptions(realResult); len(raw) > 0 {
+		_ = json.Unmarshal(raw, &realOpts)
+	}
+	optCategory := map[string]string{}
+	realByID := map[string]json.RawMessage{}
+	for _, opt := range cachedOpts {
+		if opt.ID != "" && opt.Category != "" {
+			optCategory[opt.ID] = opt.Category
+		}
+	}
+	for _, opt := range realOpts {
+		if opt.ID != "" {
+			if opt.Category != "" && optCategory[opt.ID] == "" {
+				optCategory[opt.ID] = opt.Category
+			}
+			if len(bytes.TrimSpace(opt.CurrentValue)) > 0 {
+				realByID[opt.ID] = opt.CurrentValue
+			}
+		}
+	}
+
+	var setMode, setModel bool
+	setConfig := map[string]bool{}
+	for _, line := range clientSettings {
+		env, err := acp.Parse(line)
+		if err != nil {
+			continue
+		}
+		switch env.Method {
+		case "session/set_mode":
+			setMode = true
+		case "session/set_model":
+			setModel = true
+		case "session/set_config_option":
+			var p struct {
+				ConfigID string `json:"configId"`
+			}
+			if json.Unmarshal(env.Params, &p) == nil && p.ConfigID != "" {
+				setConfig[p.ConfigID] = true
+				cat := optCategory[p.ConfigID]
+				if p.ConfigID == "mode" || cat == "mode" {
+					setMode = true
+				}
+				if p.ConfigID == "model" || cat == "model" {
+					setModel = true
+				}
+			}
+		}
+	}
+
+	var raw [][]byte
+	reconciledMode := false
+	if cachedMode, realMode := currentModeID(cachedResult), currentModeID(realResult); !setMode && cachedMode != "" && realMode != "" && cachedMode != realMode {
+		if req, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      0,
+			"method":  "session/set_mode",
+			"params":  map[string]string{"sessionId": real, "modeId": cachedMode},
+		}); err == nil {
+			raw = append(raw, req)
+			reconciledMode = true
+		}
+	}
+
+	reconciledModel := false
+	if !s.HideModelVariants && !setModel {
+		cachedModel, cachedAvail := currentModelID(cachedResult)
+		realModel, realAvail := currentModelID(realResult)
+		if cachedAvail && realAvail && cachedModel != "" && realModel != "" && cachedModel != realModel {
+			if req, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      0,
+				"method":  "session/set_model",
+				"params":  map[string]string{"sessionId": real, "modelId": cachedModel},
+			}); err == nil {
+				raw = append(raw, req)
+				reconciledModel = true
+			}
+		}
+	}
+
+	for _, opt := range cachedOpts {
+		if opt.ID == "" || len(bytes.TrimSpace(opt.CurrentValue)) == 0 {
+			continue
+		}
+		realVal, ok := realByID[opt.ID]
+		if !ok || jsonValuesEqual(opt.CurrentValue, realVal) {
+			continue
+		}
+		if setConfig[opt.ID] {
+			continue
+		}
+		if (opt.ID == "mode" || opt.Category == "mode") && (setMode || reconciledMode) {
+			continue
+		}
+		if (opt.ID == "model" || opt.Category == "model") && (setModel || reconciledModel) {
+			continue
+		}
+		if req, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      0,
+			"method":  "session/set_config_option",
+			"params": map[string]any{
+				"sessionId": real,
+				"configId":  opt.ID,
+				"value":     opt.CurrentValue,
+			},
+		}); err == nil {
+			raw = append(raw, req)
+		}
+	}
+
+	var allowed [][]byte
+	for _, req := range raw {
+		if s.FromClient != nil {
+			d := s.FromClient(req)
+			if d.Forward == nil {
+				continue
+			}
+			req = d.Forward
+		}
+		allowed = append(allowed, req)
+	}
+	return allowed
+}
+
+func currentModeID(result json.RawMessage) string {
+	var r struct {
+		Modes *struct {
+			CurrentModeID string `json:"currentModeId"`
+		} `json:"modes"`
+	}
+	if json.Unmarshal(result, &r) != nil || r.Modes == nil {
+		return ""
+	}
+	return r.Modes.CurrentModeID
+}
+
+func currentModelID(result json.RawMessage) (string, bool) {
+	var r struct {
+		Models *struct {
+			CurrentModelID  string            `json:"currentModelId"`
+			AvailableModels []json.RawMessage `json:"availableModels"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(result, &r) != nil || r.Models == nil {
+		return "", false
+	}
+	return r.Models.CurrentModelID, len(r.Models.AvailableModels) > 0
+}
+
+func jsonValuesEqual(a, b json.RawMessage) bool {
+	var va, vb any
+	if json.Unmarshal(a, &va) == nil && json.Unmarshal(b, &vb) == nil {
+		return reflect.DeepEqual(va, vb)
+	}
+	return bytes.Equal(bytes.TrimSpace(a), bytes.TrimSpace(b))
 }
 
 func (s *Supervisor) replyResult(id json.RawMessage, result json.RawMessage) error {

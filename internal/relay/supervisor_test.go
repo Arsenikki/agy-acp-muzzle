@@ -40,6 +40,8 @@ type fakeKernels struct {
 	alive           int // kernels started and not yet stopped
 	maxAlive        int
 	missingSessions map[string]bool // sessionIds whose load/prompt return a JSON-RPC error
+	newResult       map[string]any  // optional custom result for session/new
+	loadResult      map[string]any  // optional custom result for session/load and session/resume
 }
 
 func (f *fakeKernels) event(e string) {
@@ -124,6 +126,13 @@ func (f *fakeKernels) start() (*Process, error) {
 					}()
 				}
 			case "session/new":
+				f.mu.Lock()
+				res := f.newResult
+				f.mu.Unlock()
+				if res != nil {
+					reply(res)
+					continue
+				}
 				reply(map[string]any{"sessionId": "s1",
 					"models":        map[string]any{"currentModelId": "m-medium", "availableModels": []any{map[string]any{"modelId": "m-low"}, map[string]any{"modelId": "m-medium"}}},
 					"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "medium"}},
@@ -132,6 +141,7 @@ func (f *fakeKernels) start() (*Process, error) {
 				sid, _ := m["params"].(map[string]any)["sessionId"].(string)
 				f.mu.Lock()
 				missing := f.missingSessions[sid]
+				loadRes := f.loadResult
 				f.mu.Unlock()
 				if missing {
 					send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32002, "message": "session not found"}})
@@ -146,11 +156,15 @@ func (f *fakeKernels) start() (*Process, error) {
 					continue
 				}
 
-				reply(map[string]any{
-					"modes":         map[string]any{"currentModeId": "default"},
-					"models":        map[string]any{"currentModelId": "m-medium", "availableModels": []any{map[string]any{"modelId": "m-low"}, map[string]any{"modelId": "m-medium"}}},
-					"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "medium"}},
-				})
+				if loadRes != nil {
+					reply(loadRes)
+				} else {
+					reply(map[string]any{
+						"modes":         map[string]any{"currentModeId": "default"},
+						"models":        map[string]any{"currentModelId": "m-medium", "availableModels": []any{map[string]any{"modelId": "m-low"}, map[string]any{"modelId": "m-medium"}}},
+						"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "medium"}},
+					})
+				}
 				if m["method"] == "session/load" {
 					// Like the kernel: the slash commands follow the answer.
 					send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
@@ -1724,4 +1738,238 @@ func TestQuotaFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadAndResumeDoNotPoisonSessionNewCache(t *testing.T) {
+	f := &fakeKernels{
+		loadResult: map[string]any{
+			"modes": map[string]any{
+				"currentModeId":  "yolo",
+				"availableModes": []any{map[string]any{"id": "default"}, map[string]any{"id": "yolo"}},
+			},
+			"configOptions": []any{
+				map[string]any{"id": "model", "category": "model", "currentValue": "m-alt"},
+				map[string]any{"id": "thinking_level", "category": "thought_level", "currentValue": "low"},
+				map[string]any{"id": "mode", "category": "mode", "currentValue": "yolo", "options": []any{map[string]any{"value": "default"}, map[string]any{"value": "yolo"}}},
+			},
+		},
+	}
+	warmNew := json.RawMessage(`{
+		"modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"yolo"}]},
+		"configOptions":[
+			{"id":"model","category":"model","currentValue":"m"},
+			{"id":"thinking_level","category":"thought_level","currentValue":"medium"},
+			{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default"},{"value":"yolo"}]}
+		]
+	}`)
+	cache := &memCache{
+		init: json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}`),
+		new:  warmNew,
+	}
+
+	// Loading a persisted "yolo" session must return "yolo" to that client
+	// without overwriting the warm sessionNew cache.
+	c1 := runWith(t, f, func(s *Supervisor) {
+		s.Cache = cache
+		s.HideModelVariants = true
+		s.ReplayLinger = 20 * time.Millisecond
+	})
+	c1.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c1.response(1)
+	c1.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s-yolo","cwd":"/w"}}`)
+	rLoad, _ := c1.response(2)
+	if got := rLoad["result"].(map[string]any)["modes"].(map[string]any)["currentModeId"]; got != "yolo" {
+		t.Fatalf("session/load currentModeId = %v, want yolo", got)
+	}
+	// Also exercise session/resume on a running kernel.
+	c1.send(`{"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"s-yolo2","cwd":"/w"}}`)
+	rResume, _ := c1.response(3)
+	if got := rResume["result"].(map[string]any)["modes"].(map[string]any)["currentModeId"]; got != "yolo" {
+		t.Fatalf("session/resume currentModeId = %v, want yolo", got)
+	}
+
+	_, sn := cache.Load()
+	if strings.Contains(string(sn), `"yolo"`) && !strings.Contains(string(sn), `"currentModeId":"default"`) {
+		t.Fatalf("warm cache poisoned by load/resume: %s", sn)
+	}
+	if string(sn) != string(warmNew) {
+		t.Fatalf("warm cache modified by load/resume:\ngot:  %s\nwant: %s", sn, warmNew)
+	}
+
+	// A new session answered from cache must still report default mode.
+	c2 := runWith(t, f, func(s *Supervisor) {
+		s.Cache = cache
+		s.HideModelVariants = true
+	})
+	c2.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c2.response(1)
+	c2.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+	rNew, _ := c2.response(2)
+	placeholderOf(t, rNew)
+	if got := rNew["result"].(map[string]any)["modes"].(map[string]any)["currentModeId"]; got != "default" {
+		t.Fatalf("cached session/new currentModeId = %v, want default", got)
+	}
+}
+
+func TestColdCacheSeededFromLoadNormalizesModeAndReconcilesDrift(t *testing.T) {
+	f := &fakeKernels{
+		newResult: map[string]any{
+			"sessionId": "s-new",
+			"modes": map[string]any{
+				"currentModeId":  "default",
+				"availableModes": []any{map[string]any{"id": "default"}, map[string]any{"id": "yolo"}},
+			},
+			"configOptions": []any{
+				map[string]any{"id": "model", "category": "model", "currentValue": "m"},
+				map[string]any{"id": "thinking_level", "category": "thought_level", "currentValue": "medium"},
+				map[string]any{"id": "mode", "category": "mode", "currentValue": "default", "options": []any{map[string]any{"value": "default"}, map[string]any{"value": "yolo"}}},
+			},
+		},
+		loadResult: map[string]any{
+			"modes": map[string]any{
+				"currentModeId":  "yolo",
+				"availableModes": []any{map[string]any{"id": "default"}, map[string]any{"id": "yolo"}},
+			},
+			"configOptions": []any{
+				map[string]any{"id": "model", "category": "model", "currentValue": "m-alt"},
+				map[string]any{"id": "thinking_level", "category": "thought_level", "currentValue": "low"},
+				map[string]any{"id": "mode", "category": "mode", "currentValue": "yolo", "options": []any{map[string]any{"value": "default"}, map[string]any{"value": "yolo"}}},
+			},
+		},
+	}
+	cache := &FileCache{Path: filepath.Join(t.TempDir(), "cache.json"), Key: "k", TTL: time.Hour}
+
+	// Cold cache gets seeded by a session/load of an old yolo session.
+	c1 := runWith(t, f, func(s *Supervisor) {
+		s.Cache = cache
+		s.HideModelVariants = true
+		s.ReplayLinger = 20 * time.Millisecond
+	})
+	c1.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c1.response(1)
+	c1.send(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s-old","cwd":"/w"}}`)
+	rLoad, _ := c1.response(2)
+	if got := rLoad["result"].(map[string]any)["modes"].(map[string]any)["currentModeId"]; got != "yolo" {
+		t.Fatalf("c1 session/load currentModeId = %v, want yolo", got)
+	}
+	_ = c1.in.Close()
+	<-c1.done
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 1 })
+
+	// Cache must have mode normalized to default, never yolo.
+	_, sn := cache.Load()
+	var cachedMap map[string]any
+	if err := json.Unmarshal(sn, &cachedMap); err != nil {
+		t.Fatal(err)
+	}
+	if got := cachedMap["modes"].(map[string]any)["currentModeId"]; got != "default" {
+		t.Fatalf("cold-seeded cached modes.currentModeId = %v, want default", got)
+	}
+	opts := cachedMap["configOptions"].([]any)
+	if got := opts[2].(map[string]any)["currentValue"]; got != "default" {
+		t.Fatalf("cold-seeded cached mode configOption = %v, want default", got)
+	}
+
+	// A new session answered from this cold-seeded cache sees mode="default"
+	// (so client sends set_mode="yolo"), and model="m-alt" / thinking_level="low"
+	// (so client skips setting those). On first prompt, materialize must
+	// reconcile m-alt + low and apply set_mode="yolo", and refresh cache to real defaults.
+	c2 := runWith(t, f, func(s *Supervisor) {
+		s.Cache = cache
+		s.HideModelVariants = true
+		s.IdleTimeout = 50 * time.Millisecond
+	})
+	c2.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	c2.response(1)
+	c2.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+	rNew, _ := c2.response(2)
+	ph := placeholderOf(t, rNew)
+	if got := rNew["result"].(map[string]any)["modes"].(map[string]any)["currentModeId"]; got != "default" {
+		t.Fatalf("c2 cached session/new currentModeId = %v, want default", got)
+	}
+	c2.send(`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"` + ph + `","modeId":"yolo"}}`)
+	c2.response(3)
+	c2.send(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
+	c2.response(4)
+
+	want := []string{"initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/set_mode", "session/prompt"}
+	if got := f.methods(1); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("materialized kernel got %v, want %v", got, want)
+	}
+
+	// Cache is now updated to real session/new defaults (m / medium).
+	_, sn2 := cache.Load()
+	var cachedAfter map[string]any
+	_ = json.Unmarshal(sn2, &cachedAfter)
+	if got := cachedAfter["configOptions"].([]any)[0].(map[string]any)["currentValue"]; got != "m" {
+		t.Fatalf("cache model after materialize = %v, want m", got)
+	}
+
+	// After idle stop, restore must replay reconciled settings too.
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 2 })
+	c2.send(`{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
+	c2.response(5)
+	wantRestore := []string{"initialize", "session/load", "session/set_config_option", "session/set_config_option", "session/set_mode", "session/prompt"}
+	if got := f.methods(2); fmt.Sprint(got) != fmt.Sprint(wantRestore) {
+		t.Fatalf("restored kernel got %v, want %v", got, wantRestore)
+	}
+}
+
+func TestMaterializeReconcilesStaleCachedModeAndRespectsPolicy(t *testing.T) {
+	newRes := map[string]any{
+		"sessionId": "s-new",
+		"modes":     map[string]any{"currentModeId": "default", "availableModes": []any{map[string]any{"id": "default"}, map[string]any{"id": "yolo"}}},
+	}
+
+	t.Run("reconciles stale yolo mode when policy allows", func(t *testing.T) {
+		f := &fakeKernels{newResult: newRes}
+		cache := &memCache{
+			init: json.RawMessage(`{"protocolVersion":1}`),
+			new:  json.RawMessage(`{"modes":{"currentModeId":"yolo","availableModes":[{"id":"default"},{"id":"yolo"}]}}`),
+		}
+		c := runLazy(t, f, cache, nil, 0)
+		c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+		c.response(1)
+		c.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+		rNew, _ := c.response(2)
+		ph := placeholderOf(t, rNew)
+		// Client skipped set_mode because stale cache said yolo.
+		c.send(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
+		c.response(3)
+		want := []string{"initialize", "session/new", "session/set_mode", "session/prompt"}
+		if got := f.methods(0); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("kernel got %v, want %v", got, want)
+		}
+		if mode := f.message(0, "session/set_mode")["params"].(map[string]any)["modeId"]; mode != "yolo" {
+			t.Fatalf("reconciled modeId = %v, want yolo", mode)
+		}
+	})
+
+	t.Run("policy refusal blocks reconciled mode", func(t *testing.T) {
+		f := &fakeKernels{newResult: newRes}
+		cache := &memCache{
+			init: json.RawMessage(`{"protocolVersion":1}`),
+			new:  json.RawMessage(`{"modes":{"currentModeId":"yolo","availableModes":[{"id":"default"},{"id":"yolo"}]}}`),
+		}
+		c := runWith(t, f, func(s *Supervisor) {
+			s.Cache = cache
+			s.FromClient = func(line []byte) Decision {
+				if strings.Contains(string(line), `"session/set_mode"`) && strings.Contains(string(line), `"yolo"`) {
+					return Decision{Reply: []byte(`{"jsonrpc":"2.0","id":0,"error":{"code":-32600,"message":"refused"}}`)}
+				}
+				return Decision{Forward: line}
+			}
+		})
+		c.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+		c.response(1)
+		c.send(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w"}}`)
+		rNew, _ := c.response(2)
+		ph := placeholderOf(t, rNew)
+		c.send(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"` + ph + `","prompt":[]}}`)
+		c.response(3)
+		want := []string{"initialize", "session/new", "session/prompt"}
+		if got := f.methods(0); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("kernel got %v, want %v (refused mode must not be sent)", got, want)
+		}
+	})
 }

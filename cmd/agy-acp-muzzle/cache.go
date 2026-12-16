@@ -36,6 +36,10 @@ func probeCache(log *slog.Logger, o options) (relay.Cache, relay.SessionStore) {
 	return cache, &relay.FileSessionStore{Dir: filepath.Join(dir, "sessions")}
 }
 
+// cacheSchemaVersion invalidates cached payloads written by older muzzle
+// builds whose cache rules differed (e.g. session/load overwriting sessionNew).
+const cacheSchemaVersion = "v2"
+
 // kernelKey identifies the kernel build (size and modification time, not its
 // path: the same build installed elsewhere answers the same), so a kernel
 // upgrade invalidates the cached answers.
@@ -44,5 +48,5 @@ func kernelKey(kernel, mode string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s|%d|%d", mode, fi.Size(), fi.ModTime().UnixNano()), nil
+	return fmt.Sprintf("%s|%s|%d|%d", cacheSchemaVersion, mode, fi.Size(), fi.ModTime().UnixNano()), nil
 }
