@@ -105,3 +105,69 @@ func TestFileCacheTryLockStart(t *testing.T) {
 	}
 	release3()
 }
+
+func TestDefaultSessionNewMetadata(t *testing.T) {
+	t.Run("resets mode to default while keeping models and non-mode options", func(t *testing.T) {
+		in := json.RawMessage(`{
+			"_meta": {"tier": "pro"},
+			"modes": {"currentModeId": "yolo", "availableModes": [{"id": "auto_edit"}, {"id": "default"}, {"id": "yolo"}]},
+			"models": {"currentModelId": "m-alt-low"},
+			"configOptions": [
+				{"id": "model", "category": "model", "currentValue": "m-alt"},
+				{"id": "thinking_level", "category": "thought_level", "currentValue": "low"},
+				{"id": "mode", "category": "mode", "currentValue": "yolo", "options": [{"value": "auto_edit"}, {"value": "default"}, {"value": "yolo"}]}
+			]
+		}`)
+		got := defaultSessionNewMetadata(in)
+		var out map[string]any
+		if err := json.Unmarshal(got, &out); err != nil {
+			t.Fatal(err)
+		}
+		if m := out["modes"].(map[string]any)["currentModeId"]; m != "default" {
+			t.Fatalf("modes.currentModeId = %v, want default", m)
+		}
+		opts := out["configOptions"].([]any)
+		if opts[0].(map[string]any)["currentValue"] != "m-alt" {
+			t.Fatalf("model configOption changed: %v", opts[0])
+		}
+		if opts[1].(map[string]any)["currentValue"] != "low" {
+			t.Fatalf("thinking_level configOption changed: %v", opts[1])
+		}
+		if opts[2].(map[string]any)["currentValue"] != "default" {
+			t.Fatalf("mode configOption currentValue = %v, want default", opts[2])
+		}
+		if out["models"].(map[string]any)["currentModelId"] != "m-alt-low" {
+			t.Fatalf("models changed: %v", out["models"])
+		}
+	})
+
+	t.Run("falls back to first available mode or default when availableModes absent", func(t *testing.T) {
+		gotNoAvail := defaultSessionNewMetadata(json.RawMessage(`{"modes":{"currentModeId":"yolo"}}`))
+		if !strings.Contains(string(gotNoAvail), `"currentModeId":"default"`) {
+			t.Fatalf("no availableModes: %s", gotNoAvail)
+		}
+		gotGrouped := defaultSessionNewMetadata(json.RawMessage(`{
+			"modes":{"currentModeId":"yolo","availableModes":[{"id":"plan"},{"id":"yolo"}]},
+			"configOptions":[{"id":"perm","category":"mode","currentValue":"yolo","options":[{"group":"g","options":[{"value":"plan"},{"value":"yolo"}]}]}]
+		}`))
+		var out map[string]any
+		if err := json.Unmarshal(gotGrouped, &out); err != nil {
+			t.Fatal(err)
+		}
+		if m := out["modes"].(map[string]any)["currentModeId"]; m != "plan" {
+			t.Fatalf("modes.currentModeId = %v, want plan", m)
+		}
+		opts := out["configOptions"].([]any)
+		if v := opts[0].(map[string]any)["currentValue"]; v != "plan" {
+			t.Fatalf("grouped mode currentValue = %v, want plan", v)
+		}
+	})
+
+	t.Run("handles null or invalid json cleanly", func(t *testing.T) {
+		for _, in := range []json.RawMessage{json.RawMessage(`{}`), json.RawMessage(`{"modes":null,"configOptions":null}`), json.RawMessage(`not-json`)} {
+			if got := defaultSessionNewMetadata(in); string(got) != string(in) {
+				t.Fatalf("for %s got %s, want unchanged", in, got)
+			}
+		}
+	})
+}

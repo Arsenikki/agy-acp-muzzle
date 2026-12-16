@@ -138,3 +138,16 @@ func TestConversationFlags(t *testing.T) {
 		t.Fatalf("malformed = (%v, %d, %v, %v)", ret, maxB, retErr, maxErr)
 	}
 }
+
+func TestKernelKeyIncludesSchemaVersion(t *testing.T) {
+	p := t.TempDir() + "/kernel"
+	writeFile(t, p, "bin")
+	k, err := kernelKey(p, "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrefix := cacheSchemaVersion + "|open|"
+	if len(k) <= len(wantPrefix) || k[:len(wantPrefix)] != wantPrefix {
+		t.Fatalf("kernelKey = %q, want prefix %q", k, wantPrefix)
+	}
+}
