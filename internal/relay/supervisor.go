@@ -655,8 +655,8 @@ func (s *Supervisor) restoreSession(sid string, rec *sessionRec) {
 	params["sessionId"], _ = json.Marshal(sid)
 	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 0, "method": "session/load", "params": params})
 	if _, err := s.call(req, false); err != nil {
+		// (e.g. already loaded, after a resume that failed late): the settings still apply
 		s.Log.Warn("session not restored", "session", sid, "err", err)
-		return
 	}
 	for _, setting := range rec.settings {
 		if _, err := s.call(setting, false); err != nil {

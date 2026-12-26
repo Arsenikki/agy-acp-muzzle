@@ -175,11 +175,18 @@ func (s *Supervisor) runResumes() {
 // resume moves one stuck turn's conversation to a fresh session and returns
 // the prompt to send there. A nil prompt means the client's session was not
 // switched (a cancel, an error): the caller puts the old one back.
-func (s *Supervisor) resume(t *turn, rec *sessionRec) ([]byte, error) {
+func (s *Supervisor) resume(t *turn, rec *sessionRec) (_ []byte, err error) {
 	old := t.session
 	clientSID := s.clientSID(old)
 	s.trigger = &trigger{id: json.RawMessage(t.client), method: "session/prompt", session: clientSID}
-	defer func() { s.trigger = nil }()
+	defer func() {
+		// A cancel was answered already (readClient): a later failure is not news to the client.
+		if err != nil && s.trigger.isCancelled() {
+			delete(s.inflightClient, t.client)
+			err = nil
+		}
+		s.trigger = nil
+	}()
 	if s.cancelQueued(clientSID) { // read while the kernel restarted
 		s.trigger.cancelled = true
 		_ = s.replyCancelled(json.RawMessage(t.client))

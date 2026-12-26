@@ -2428,3 +2428,35 @@ func TestAutoResumeHangingRetry(t *testing.T) {
 		t.Fatalf("resumed after %s: waited for the turn timeout", took)
 	}
 }
+
+// A cancel answered during the history load, followed by that load failing,
+// must not answer the prompt a second time.
+func TestAutoResumeCancelThenErrorAnswersOnce(t *testing.T) {
+	f := &fakeKernels{freshIDs: true, emptySessions: map[string]bool{"s1": true}, loadDelay: 800 * time.Millisecond}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.TurnGuard, s.AutoResume = true, true
+		s.RestoreTimeout = 400 * time.Millisecond
+	})
+	openSession(c)
+	c.send(prompt(3, "hello"))
+	time.Sleep(150 * time.Millisecond) // empty, retried, empty again: the history load is under way
+	c.send(cancelLine("s1"))
+	r, _ := c.response(3)
+	if r["result"] == nil || r["result"].(map[string]any)["stopReason"] != "cancelled" {
+		t.Fatalf("got %v", r)
+	}
+	deadline := time.After(1500 * time.Millisecond)
+	for {
+		select {
+		case line, ok := <-c.out:
+			if !ok {
+				return
+			}
+			if strings.Contains(line, `"id":3`) {
+				t.Fatalf("prompt answered twice: %s", line)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
