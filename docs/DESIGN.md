@@ -230,6 +230,23 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   `failed` update yet), `--tool-timeout` (default 2 h) applies instead, and a
   timeout names the tool. Verified: with `--turn-timeout 60s` a 120 s
   background command now completes and the turn ends normally.
+- **Stuck conversations (auto-resume):** a conversation of ~500 steps with
+  hundreds of viewed images (its model input ~247k tokens against a 256k
+  mark in the kernel's generation records) stopped working for good: first
+  turns no longer ended after the answer, then every prompt ended at once
+  with no output, on every model, even with the unfinished last turn
+  removed. A fresh session on the same account answered normally, and the
+  stuck conversation still loaded. With `--auto-resume` (default on), a
+  turn that ends without any output, or is silent from the start with no
+  tool running, and that no recorded quota error explains, is resumed once:
+  the kernel is restarted without the stuck session, its history replay is
+  captured and condensed into a text transcript (the first user message
+  plus the latest ~150k characters; tool calls by title, no outputs or
+  images), a fresh session gets the same parameters and settings, the
+  client's session id is pointed at it (persisted for placeholders), and
+  the client's prompt is sent again behind the transcript, with a notice.
+  Measured on a copy of that conversation: resumed in 3.5 s, the fresh
+  session started at ~45k input tokens and answered in context.
 - **Quota errors:** with the model quota used up, a fresh session's turn
   ends with the kernel's text "Usage Limit Reached … Your limit will reset
   in 2 days, 12 hours." and a successful `end_turn`; the turn guard fails it

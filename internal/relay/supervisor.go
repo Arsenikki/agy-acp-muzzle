@@ -63,6 +63,8 @@ type Supervisor struct {
 	// running: the kernel is silent while it waits for a background command
 	// (zero: wait for the tool however long it takes).
 	ToolTimeout time.Duration
+	// AutoResume resumes a stuck conversation in a fresh kernel session (see resume.go).
+	AutoResume bool
 	// AutoContinue is how often a turn the kernel's harness crashed in is
 	// continued before the crash reaches the client (zero disables).
 	AutoContinue int
@@ -107,6 +109,7 @@ type Supervisor struct {
 	replayLinger     bool
 	realToLazy       map[string]string // kernel session id -> placeholder
 	turns            map[string]*turn  // prompt request id -> turn
+	resumes          []*turn           // stuck turns the main loop resumes (see resume.go)
 	lastKernelOutput time.Time
 	blockedBy        string // last logged reason the kernel could not idle
 
@@ -195,6 +198,10 @@ func (s *Supervisor) Run() error {
 	}
 
 	for {
+		if len(s.resumes) > 0 {
+			s.runResumes()
+			s.armIdle(idle)
+		}
 		// Client lines queued while the loop was blocked come first, in order.
 		if len(s.backlog) > 0 {
 			line := s.backlog[0]
@@ -403,7 +410,7 @@ func (s *Supervisor) fromClient(line []byte) error {
 		return nil
 	}
 	if env.Method == "session/prompt" {
-		s.startTurn(id, sid)
+		s.startTurn(id, sid, env.Params)
 		s.lastKernelOutput = time.Now() // waiting for the kernel from now
 	}
 	s.track(env, d.Forward)
@@ -654,6 +661,12 @@ func (s *Supervisor) restore() error {
 // refused) or, with passthrough, handled normally so concurrent sessions on
 // the connection are unaffected.
 func (s *Supervisor) call(req []byte, passthrough bool) (json.RawMessage, error) {
+	return s.callWith(req, passthrough, nil)
+}
+
+// callWith is call that also hands the dropped notifications (without
+// passthrough) to onNote, e.g. a history replay to keep.
+func (s *Supervisor) callWith(req []byte, passthrough bool, onNote func(*acp.Envelope)) (json.RawMessage, error) {
 	var msg map[string]json.RawMessage
 	if err := json.Unmarshal(req, &msg); err != nil {
 		return nil, err
@@ -703,6 +716,9 @@ func (s *Supervisor) call(req []byte, passthrough bool) (json.RawMessage, error)
 			if err == nil && env.Kind() == acp.KindRequest {
 				reply, _ := acp.ErrorResponse(env.ID, acp.RPCError{Code: acp.CodeInternalError, Message: "agy-acp-muzzle: restoring"})
 				_ = s.toKernel(reply)
+			}
+			if err == nil && env.Kind() == acp.KindNotification && onNote != nil {
+				onNote(env)
 			}
 		case <-deadline:
 			return nil, errors.New("timed out")

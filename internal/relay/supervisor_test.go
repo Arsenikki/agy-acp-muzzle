@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Arsenikki/agy-acp-muzzle/internal/acp"
 )
 
 // fakeKernels starts in-process kernels and records what each one received.
@@ -40,6 +42,10 @@ type fakeKernels struct {
 	alive           int // kernels started and not yet stopped
 	maxAlive        int
 	missingSessions map[string]bool // sessionIds whose load/prompt return a JSON-RPC error
+	freshIDs        bool            // session/new returns s1, s2, ... instead of always s1
+	newSessions     int
+	alwaysEmpty     bool            // every prompt ends without output
+	emptySessions   map[string]bool // prompts in these sessions end without output (stuck conversations)
 	newResult       map[string]any  // optional custom result for session/new
 	loadResult      map[string]any  // optional custom result for session/load and session/resume
 }
@@ -103,9 +109,15 @@ func (f *fakeKernels) start() (*Process, error) {
 			f.mu.Unlock()
 			id := m["id"]
 			reply := func(result any) { send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result}) }
+			msgSID := "s1"
+			if p, ok := m["params"].(map[string]any); ok {
+				if sid, ok := p["sessionId"].(string); ok && sid != "" {
+					msgSID = sid
+				}
+			}
 			update := func(text string) {
 				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-					"sessionId": "s1", "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": text}},
+					"sessionId": msgSID, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": text}},
 				}})
 			}
 			switch m["method"] {
@@ -133,7 +145,14 @@ func (f *fakeKernels) start() (*Process, error) {
 					reply(res)
 					continue
 				}
-				reply(map[string]any{"sessionId": "s1",
+				newID := "s1"
+				f.mu.Lock()
+				f.newSessions++
+				if f.freshIDs {
+					newID = fmt.Sprintf("s%d", f.newSessions)
+				}
+				f.mu.Unlock()
+				reply(map[string]any{"sessionId": newID,
 					"models":        map[string]any{"currentModelId": "m-medium", "availableModels": []any{map[string]any{"modelId": "m-low"}, map[string]any{"modelId": "m-medium"}}},
 					"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "medium"}},
 				})
@@ -175,7 +194,12 @@ func (f *fakeKernels) start() (*Process, error) {
 				sid, _ := m["params"].(map[string]any)["sessionId"].(string)
 				f.mu.Lock()
 				missing := f.missingSessions[sid]
+				empty := f.alwaysEmpty || f.emptySessions[sid]
 				f.mu.Unlock()
+				if empty {
+					reply(map[string]any{"stopReason": "end_turn"})
+					continue
+				}
 				if missing {
 					send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32002, "message": "session not found"}})
 					continue
@@ -2028,5 +2052,156 @@ func TestWatchdogNoToolLimit(t *testing.T) {
 	c.send(prompt(4, "hang"))
 	if r, _ := c.response(4); r["error"] == nil {
 		t.Fatalf("silent turn without a tool should fail: %v", r)
+	}
+}
+
+func promptOf(m map[string]any) []any {
+	blocks, _ := m["params"].(map[string]any)["prompt"].([]any)
+	return blocks
+}
+
+// A conversation that ends every turn without output is resumed in a fresh
+// session: history replayed into a transcript, the client's id kept, its
+// prompt sent again behind the transcript.
+func TestAutoResumeStuckConversation(t *testing.T) {
+	f := &fakeKernels{freshIDs: true, emptySessions: map[string]bool{"s1": true}}
+	c := runWith(t, f, func(s *Supervisor) { s.TurnGuard = true; s.AutoResume = true })
+	openSession(c) // the client knows the session as s1
+	c.send(prompt(3, "what next?"))
+	r, notes := c.response(3)
+	if r["result"] == nil {
+		t.Fatalf("resumed turn: %v", r)
+	}
+	text := fmt.Sprint(notes)
+	if !strings.Contains(text, "Continuing in a fresh session") || !strings.Contains(text, "hi") {
+		t.Fatalf("notes = %v", notes)
+	}
+	for _, n := range notes {
+		if sid := n["params"].(map[string]any)["sessionId"]; sid != "s1" {
+			t.Fatalf("update for %v, want the client's id s1: %v", sid, n)
+		}
+	}
+	// The kernel was restarted without the stuck session, which was loaded for its history.
+	if got := f.methods(1); fmt.Sprint(got) != "[initialize session/load session/new session/prompt]" {
+		t.Fatalf("fresh kernel got %v", got)
+	}
+	if p := f.message(1, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" || p["cwd"] != "/w" {
+		t.Fatalf("history load: %v", p)
+	}
+	if p := f.message(1, "session/new")["params"].(map[string]any); p["cwd"] != "/w" {
+		t.Fatalf("fresh session params: %v", p)
+	}
+	pr := f.message(1, "session/prompt")
+	blocks := promptOf(pr)
+	if pr["params"].(map[string]any)["sessionId"] != "s2" || len(blocks) != 2 {
+		t.Fatalf("resumed prompt: %v", pr)
+	}
+	seed := blocks[0].(map[string]any)["text"].(string)
+	if !strings.Contains(seed, "<transcript>") || !strings.Contains(seed, "Assistant: replayed history") {
+		t.Fatalf("transcript: %q", seed)
+	}
+	if blocks[1].(map[string]any)["text"] != "what next?" {
+		t.Fatalf("original prompt not sent again: %v", blocks[1])
+	}
+	// The client's id now names the fresh session.
+	c.send(prompt(4, "and then?"))
+	if r, _ := c.response(4); r["result"] == nil {
+		t.Fatalf("next prompt: %v", r)
+	}
+	var last map[string]any
+	for _, m := range f.received[len(f.received)-1] {
+		if m["method"] == "session/prompt" {
+			last = m
+		}
+	}
+	if last["params"].(map[string]any)["sessionId"] != "s2" || promptText(last) != "and then?" {
+		t.Fatalf("next prompt went to %v", last)
+	}
+}
+
+// Resumed once per prompt: a fresh session that is stuck too fails as before.
+func TestAutoResumeOnlyOnce(t *testing.T) {
+	f := &fakeKernels{freshIDs: true, alwaysEmpty: true}
+	c := runWith(t, f, func(s *Supervisor) { s.TurnGuard = true; s.AutoResume = true })
+	openSession(c)
+	c.send(prompt(3, "hello"))
+	r, _ := c.response(3)
+	e, _ := r["error"].(map[string]any)
+	if e == nil || !strings.Contains(e["message"].(string), "turn ended without any output") {
+		t.Fatalf("got %v", r)
+	}
+	if started, _ := f.counts(); started != 2 {
+		t.Fatalf("started %d kernels, want 2 (one resume)", started)
+	}
+}
+
+// A turn silent from the start with no tool running is stuck: resumed too.
+func TestAutoResumeSilentTurn(t *testing.T) {
+	f := &fakeKernels{freshIDs: true}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.TurnGuard = true
+		s.AutoResume = true
+		s.TurnTimeout = 100 * time.Millisecond
+	})
+	openSession(c)
+	c.send(prompt(3, "hang"))
+	r, _ := c.response(3)
+	if r["result"] == nil {
+		t.Fatalf("silent turn not resumed: %v", r)
+	}
+	if blocks := promptOf(f.message(1, "session/prompt")); len(blocks) != 2 || blocks[1].(map[string]any)["text"] != "hang" {
+		t.Fatalf("resumed prompt: %v", blocks)
+	}
+}
+
+// No resume when a recorded quota error explains the empty turn, or when disabled.
+func TestAutoResumeNotForQuotaOrWhenOff(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		on    bool
+		quota string
+	}{{"quota", true, "Usage Limit Reached\n\nYou have reached your current quota for this period."}, {"off", false, ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeKernels{freshIDs: true, emptySessions: map[string]bool{"s1": true}}
+			c := runWith(t, f, func(s *Supervisor) {
+				s.TurnGuard = true
+				s.AutoResume = tc.on
+				s.QuotaError = func(string) string { return tc.quota }
+			})
+			openSession(c)
+			c.send(prompt(3, "hello"))
+			if r, _ := c.response(3); r["error"] == nil {
+				t.Fatalf("got %v", r)
+			}
+			if started, _ := f.counts(); started != 1 {
+				t.Fatalf("started %d kernels, want no resume", started)
+			}
+		})
+	}
+}
+
+func TestTranscriptKeepsFirstAndLatest(t *testing.T) {
+	var hist []*acp.Envelope
+	add := func(kind, text string) {
+		line, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+			"sessionId": "s1", "update": map[string]any{"sessionUpdate": kind, "title": text, "content": map[string]any{"type": "text", "text": text}}}})
+		env, _ := acp.Parse(line)
+		hist = append(hist, env)
+	}
+	add("user_message_chunk", "make a reel")
+	for i := range 400 {
+		add("agent_message_chunk", fmt.Sprintf("reply %d ", i)+strings.Repeat("x", 1000))
+		add("tool_call", fmt.Sprintf("render %d", i))
+		add("user_message_chunk", fmt.Sprintf("next %d", i))
+	}
+	got := transcript(hist)
+	if !strings.HasPrefix(got, "User: make a reel\n[… earlier part of the conversation omitted …]") {
+		t.Fatalf("start: %q", got[:120])
+	}
+	if !strings.HasSuffix(got, "User: next 399") || len(got) > resumeBudget+10_000 {
+		t.Fatalf("end/size: %d %q", len(got), got[len(got)-60:])
+	}
+	if !strings.Contains(got, "Tool: render 399") {
+		t.Fatal("tool titles missing")
 	}
 }

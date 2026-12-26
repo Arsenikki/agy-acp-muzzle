@@ -47,10 +47,16 @@ type turn struct {
 	continues int               // continuation prompts sent after harness crashes
 	openTools map[string]string // tool calls started and not yet completed or failed -> title
 	toolWait  bool              // logged that the watchdog waits for a running tool call
+	prompt    json.RawMessage   // the client's prompt blocks, to send again when resuming
+	resumed   bool              // already resumed in a fresh session (see resume.go)
 }
 
-func (s *Supervisor) startTurn(id, session string) {
-	s.turns[id] = &turn{session: session, client: id, openTools: map[string]string{}}
+func (s *Supervisor) startTurn(id, session string, params json.RawMessage) {
+	var p struct {
+		Prompt json.RawMessage `json:"prompt"`
+	}
+	_ = json.Unmarshal(params, &p)
+	s.turns[id] = &turn{session: session, client: id, prompt: p.Prompt, openTools: map[string]string{}}
 }
 
 // observeUpdate records a kernel session/update for the turns of its session.
@@ -154,7 +160,12 @@ func (s *Supervisor) finishTurn(env *acp.Envelope, line []byte) ([]byte, bool) {
 	case text != "":
 		msg = "kernel error: " + strings.TrimSpace(strings.TrimPrefix(text, kernelErrorPrefix))
 	case !t.content:
-		msg = "turn ended without any output" + s.storedQuota(t.session)
+		quota := s.storedQuota(t.session)
+		if quota == "" && s.canResume(t) {
+			s.queueResume(t) // the client's request stays open
+			return nil, true
+		}
+		msg = "turn ended without any output" + quota
 	default:
 		return line, false
 	}
@@ -262,6 +273,13 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 		var quota string
 		if !t.content {
 			quota = s.storedQuota(t.session)
+		}
+		if tool == "" && !t.content && quota == "" && s.canResume(t) {
+			// Silent from the start with nothing running: stuck, not working.
+			cancel, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": t.session}})
+			_ = s.toKernel(cancel)
+			s.queueResume(t)
+			continue
 		}
 		s.Log.Warn("turn timed out", "session", t.session, "silentFor", silent.Round(time.Second), "tool", tool)
 		cancel, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": t.session}})

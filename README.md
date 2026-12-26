@@ -31,6 +31,9 @@ resource and reliability gaps fixed on the way.
     error in its conversation store but ended (or stalled) the turn silently;
   - a turn cut off by a crash of the kernel's harness is continued
     automatically (twice by default) before it fails;
+  - a conversation that stops responding for good (typically one that
+    outgrew the model's context) is resumed in a fresh session, with a
+    transcript of the old one, within the same turn (`--auto-resume`);
   - steering a running turn (cancel + new prompt, as Paseo does) waits for
     the running tool call to finish instead of killing it;
   - a kernel crash fails the request in flight, and the next request recovers.
@@ -123,6 +126,7 @@ A single run can then be locked with `paseo run --env AGY_LOCKDOWN=1 …`.
 | `--locked` | `AGY_LOCKDOWN` | off | locked session |
 | `--idle-timeout` | `AGY_ACP_MUZZLE_IDLE_TIMEOUT` | `3m` | stop an idle kernel (`0` keeps it) |
 | `--turn-timeout` | `AGY_ACP_MUZZLE_TURN_TIMEOUT` | `10m` | fail a turn after this long without kernel output |
+| `--auto-resume` | `AGY_ACP_MUZZLE_AUTO_RESUME` | on | resume a conversation that stopped responding in a fresh session, with a text transcript of the old one |
 | `--tool-timeout` | `AGY_ACP_MUZZLE_TOOL_TIMEOUT` | `2h` | the same while a tool call is running, e.g. a background render (`0`: no limit) |
 | `--turn-guard` | | on | fail kernel-error and empty turns |
 | `--auto-continue` | `AGY_ACP_MUZZLE_AUTO_CONTINUE` | `2` | continue a turn the kernel's harness crashed in up to this many times (`0` disables) |
