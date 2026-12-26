@@ -2106,17 +2106,20 @@ func TestAutoResumeStuckConversation(t *testing.T) {
 			t.Fatalf("update for %v, want the client's id s1: %v", sid, n)
 		}
 	}
-	// The kernel was restarted without the stuck session, which was loaded for its history.
-	if got := f.methods(1); fmt.Sprint(got) != "[initialize session/load session/new session/prompt]" {
-		t.Fatalf("fresh kernel got %v", got)
+	// One kernel loads the stuck session for its history; a clean one runs the fresh session.
+	if got := f.methods(1); fmt.Sprint(got) != "[initialize session/load]" {
+		t.Fatalf("history kernel got %v", got)
 	}
 	if p := f.message(1, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" || p["cwd"] != "/w" {
 		t.Fatalf("history load: %v", p)
 	}
-	if p := f.message(1, "session/new")["params"].(map[string]any); p["cwd"] != "/w" {
+	if got := f.methods(2); fmt.Sprint(got) != "[initialize session/new session/prompt]" {
+		t.Fatalf("clean kernel got %v", got)
+	}
+	if p := f.message(2, "session/new")["params"].(map[string]any); p["cwd"] != "/w" {
 		t.Fatalf("fresh session params: %v", p)
 	}
-	pr := f.message(1, "session/prompt")
+	pr := f.message(2, "session/prompt")
 	blocks := promptOf(pr)
 	if pr["params"].(map[string]any)["sessionId"] != "s2" || len(blocks) != 2 {
 		t.Fatalf("resumed prompt: %v", pr)
@@ -2155,8 +2158,8 @@ func TestAutoResumeOnlyOnce(t *testing.T) {
 	if e == nil || !strings.Contains(e["message"].(string), "turn ended without any output") {
 		t.Fatalf("got %v", r)
 	}
-	if started, _ := f.counts(); started != 2 {
-		t.Fatalf("started %d kernels, want 2 (one resume)", started)
+	if started, _ := f.counts(); started != 3 {
+		t.Fatalf("started %d kernels, want 3 (one resume: history + clean)", started)
 	}
 }
 
@@ -2174,7 +2177,7 @@ func TestAutoResumeSilentTurn(t *testing.T) {
 	if r["result"] == nil {
 		t.Fatalf("silent turn not resumed: %v", r)
 	}
-	if blocks := promptOf(f.message(1, "session/prompt")); len(blocks) != 2 || blocks[1].(map[string]any)["text"] != "hang" {
+	if blocks := promptOf(f.message(2, "session/prompt")); len(blocks) != 2 || blocks[1].(map[string]any)["text"] != "hang" {
 		t.Fatalf("resumed prompt: %v", blocks)
 	}
 }
@@ -2332,16 +2335,16 @@ func TestAutoResumeFailureKeepsSession(t *testing.T) {
 	f.mu.Lock()
 	f.emptySessions = nil
 	f.mu.Unlock()
-	// After an idle stop, the restore must still load s1: it is still the client's session.
-	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 2 })
+	// The restore must still load s1: it is still the client's session.
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 3 })
 	c.send(prompt(4, "again"))
 	if r, _ := c.response(4); r["result"] == nil {
 		t.Fatalf("next prompt: %v", r)
 	}
-	if got := f.methods(2); fmt.Sprint(got) != "[initialize session/load session/prompt]" {
+	if got := f.methods(3); fmt.Sprint(got) != "[initialize session/load session/prompt]" {
 		t.Fatalf("restored kernel got %v", got)
 	}
-	if p := f.message(2, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" {
+	if p := f.message(3, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" {
 		t.Fatalf("restore loaded %v", p)
 	}
 }
@@ -2370,8 +2373,8 @@ func TestAutoResumeTwoSessionsOneRestart(t *testing.T) {
 			t.Fatalf("turn %v: %v", id, r)
 		}
 	}
-	if started, _ := f.counts(); started != 2 {
-		t.Fatalf("started %d kernels, want 2 (one restart)", started)
+	if started, _ := f.counts(); started != 3 {
+		t.Fatalf("started %d kernels, want 3 (one resume for both: history + clean)", started)
 	}
 }
 
@@ -2490,7 +2493,7 @@ func TestAutoResumeHeldPromptAfterUnacknowledgedCancel(t *testing.T) {
 		t.Fatalf("resumed after %s", took)
 	}
 	// The held message went to the fresh session, not the hung one.
-	pr := f.message(1, "session/prompt")
+	pr := f.message(2, "session/prompt")
 	if blocks := promptOf(pr); pr["params"].(map[string]any)["sessionId"] != "s2" || blocks[len(blocks)-1].(map[string]any)["text"] != "still there?" {
 		t.Fatalf("resumed prompt: %v", pr)
 	}
