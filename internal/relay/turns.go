@@ -47,10 +47,17 @@ type turn struct {
 	continues int               // continuation prompts sent after harness crashes
 	openTools map[string]string // tool calls started and not yet completed or failed -> title
 	toolWait  bool              // logged that the watchdog waits for a running tool call
+	prompt    json.RawMessage   // the client's prompt blocks, to send again when resuming
+	resumed   bool              // already resumed in a fresh session (see resume.go)
+	retried   bool              // an empty turn already sent again in the same session
 }
 
-func (s *Supervisor) startTurn(id, session string) {
-	s.turns[id] = &turn{session: session, client: id, openTools: map[string]string{}}
+func (s *Supervisor) startTurn(id, session string, params json.RawMessage) {
+	var p struct {
+		Prompt json.RawMessage `json:"prompt"`
+	}
+	_ = json.Unmarshal(params, &p)
+	s.turns[id] = &turn{session: session, client: id, prompt: p.Prompt, openTools: map[string]string{}}
 }
 
 // observeUpdate records a kernel session/update for the turns of its session.
@@ -154,7 +161,18 @@ func (s *Supervisor) finishTurn(env *acp.Envelope, line []byte) ([]byte, bool) {
 	case text != "":
 		msg = "kernel error: " + strings.TrimSpace(strings.TrimPrefix(text, kernelErrorPrefix))
 	case !t.content:
-		msg = "turn ended without any output" + s.storedQuota(t.session)
+		quota := s.storedQuota(t.session)
+		if quota == "" && s.canResume(t) {
+			// The client's request stays open: first the same session again
+			// (a one-off empty turn then just succeeds), then a fresh one.
+			if !t.retried {
+				s.retryTurn(t)
+			} else {
+				s.queueResume(t)
+			}
+			return nil, true
+		}
+		msg = "turn ended without any output" + quota
 	default:
 		return line, false
 	}
@@ -231,7 +249,13 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 	if s.TurnTimeout <= 0 || s.k == nil || len(s.inflightKernel) > 0 {
 		return false
 	}
-	if now.Sub(s.lastKernelOutput) < s.TurnTimeout {
+	limit := s.TurnTimeout
+	for _, t := range s.turns {
+		if t.silentRetry() {
+			limit = min(limit, resumeRetryTimeout)
+		}
+	}
+	if now.Sub(s.lastKernelOutput) < limit {
 		return false
 	}
 	silent := now.Sub(s.lastKernelOutput)
@@ -239,6 +263,9 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 	for _, t := range s.turns {
 		if t.answered {
 			continue
+		}
+		if silent < s.TurnTimeout && !t.silentRetry() {
+			continue // only a silent retry is given up on early
 		}
 		// The kernel keeps a turn open, silently, while a tool call it started
 		// runs (e.g. a background command: a render, a download). That is work,
@@ -262,6 +289,13 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 		var quota string
 		if !t.content {
 			quota = s.storedQuota(t.session)
+		}
+		if tool == "" && !t.content && quota == "" && s.canResume(t) {
+			// Silent from the start with nothing running: stuck, not working.
+			cancel, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": t.session}})
+			_ = s.toKernel(cancel)
+			s.queueResume(t)
+			continue
 		}
 		s.Log.Warn("turn timed out", "session", t.session, "silentFor", silent.Round(time.Second), "tool", tool)
 		cancel, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": t.session}})
@@ -289,6 +323,14 @@ func (s *Supervisor) storedQuota(session string) string {
 	}
 	s.Log.Warn("turn failed on a recorded quota error", "session", session)
 	return "; the kernel recorded a quota error:\n" + q
+}
+
+// silentRetry reports whether the turn is an empty turn sent again (see
+// retryTurn) that has produced nothing yet: in a stuck conversation the retry
+// hangs instead of ending at once, so it is given up on after
+// resumeRetryTimeout, not TurnTimeout.
+func (t *turn) silentRetry() bool {
+	return t.retried && !t.resumed && !t.content && len(t.openTools) == 0
 }
 
 // runningTool names a tool call of the turn still running ("" if none).

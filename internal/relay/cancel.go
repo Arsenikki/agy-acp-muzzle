@@ -136,7 +136,7 @@ func (s *Supervisor) endDrain(session string) {
 		if err != nil {
 			continue
 		}
-		s.startTurn(string(env.ID), session)
+		s.startTurn(string(env.ID), session, env.Params)
 		s.lastKernelOutput = time.Now()
 		_ = s.toKernel(line)
 	}

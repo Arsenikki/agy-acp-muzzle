@@ -63,6 +63,8 @@ type Supervisor struct {
 	// running: the kernel is silent while it waits for a background command
 	// (zero: wait for the tool however long it takes).
 	ToolTimeout time.Duration
+	// AutoResume resumes a stuck conversation in a fresh kernel session (see resume.go).
+	AutoResume bool
 	// AutoContinue is how often a turn the kernel's harness crashed in is
 	// continued before the crash reaches the client (zero disables).
 	AutoContinue int
@@ -107,6 +109,7 @@ type Supervisor struct {
 	replayLinger     bool
 	realToLazy       map[string]string // kernel session id -> placeholder
 	turns            map[string]*turn  // prompt request id -> turn
+	resumes          []*turn           // stuck turns the main loop resumes (see resume.go)
 	lastKernelOutput time.Time
 	blockedBy        string // last logged reason the kernel could not idle
 
@@ -183,7 +186,11 @@ func (s *Supervisor) Run() error {
 
 	idle := time.NewTimer(time.Hour)
 	idle.Stop()
-	watchdog := time.NewTicker(watchdogInterval(s.TurnTimeout))
+	tick := watchdogInterval(s.TurnTimeout)
+	if s.AutoResume && s.TurnTimeout > 0 {
+		tick = min(tick, watchdogInterval(resumeRetryTimeout))
+	}
+	watchdog := time.NewTicker(tick)
 	defer watchdog.Stop()
 	steerTicker := time.NewTicker(steerTick)
 	defer steerTicker.Stop()
@@ -195,6 +202,10 @@ func (s *Supervisor) Run() error {
 	}
 
 	for {
+		if len(s.resumes) > 0 {
+			s.runResumes()
+			s.armIdle(idle)
+		}
 		// Client lines queued while the loop was blocked come first, in order.
 		if len(s.backlog) > 0 {
 			line := s.backlog[0]
@@ -403,7 +414,7 @@ func (s *Supervisor) fromClient(line []byte) error {
 		return nil
 	}
 	if env.Method == "session/prompt" {
-		s.startTurn(id, sid)
+		s.startTurn(id, sid, env.Params)
 		s.lastKernelOutput = time.Now() // waiting for the kernel from now
 	}
 	s.track(env, d.Forward)
@@ -506,6 +517,7 @@ func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 		}
 	} else if err == nil {
 		s.observeUpdate(env)
+		line = hideTranscript(line)
 		// Kernel requests and notifications name kernel session ids; the
 		// client knows lazily created sessions by their placeholders.
 		if ph, ok := s.realToLazy[sessionIDOf(env.Params)]; ok {
@@ -628,24 +640,29 @@ func (s *Supervisor) restore() error {
 		s.Cache.SaveInitialize(result)
 	}
 	for _, sid := range s.order {
-		rec := s.sessions[sid]
-		var params map[string]json.RawMessage
-		if json.Unmarshal(rec.params, &params) != nil {
-			params = map[string]json.RawMessage{}
-		}
-		params["sessionId"], _ = json.Marshal(sid)
-		req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 0, "method": "session/load", "params": params})
-		if _, err := s.call(req, false); err != nil {
-			s.Log.Warn("session not restored", "session", sid, "err", err)
-			continue
-		}
-		for _, setting := range rec.settings {
-			if _, err := s.call(setting, false); err != nil {
-				s.Log.Warn("setting not restored", "session", sid, "err", err)
-			}
-		}
+		s.restoreSession(sid, s.sessions[sid])
 	}
 	return nil
+}
+
+// restoreSession loads a session into the running kernel (dropping its
+// history replay) and re-applies its settings.
+func (s *Supervisor) restoreSession(sid string, rec *sessionRec) {
+	var params map[string]json.RawMessage
+	if json.Unmarshal(rec.params, &params) != nil || params == nil {
+		params = map[string]json.RawMessage{}
+	}
+	params["sessionId"], _ = json.Marshal(sid)
+	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 0, "method": "session/load", "params": params})
+	if _, err := s.call(req, false); err != nil {
+		// (e.g. already loaded, after a resume that failed late): the settings still apply
+		s.Log.Warn("session not restored", "session", sid, "err", err)
+	}
+	for _, setting := range rec.settings {
+		if _, err := s.call(setting, false); err != nil {
+			s.Log.Warn("setting not restored", "session", sid, "err", err)
+		}
+	}
 }
 
 // call sends req (its id replaced by a supervisor id) to the kernel and waits
@@ -654,6 +671,12 @@ func (s *Supervisor) restore() error {
 // refused) or, with passthrough, handled normally so concurrent sessions on
 // the connection are unaffected.
 func (s *Supervisor) call(req []byte, passthrough bool) (json.RawMessage, error) {
+	return s.callWith(req, passthrough, nil)
+}
+
+// callWith is call that also hands the dropped notifications (without
+// passthrough) to onNote, e.g. a history replay to keep.
+func (s *Supervisor) callWith(req []byte, passthrough bool, onNote func(*acp.Envelope)) (json.RawMessage, error) {
 	var msg map[string]json.RawMessage
 	if err := json.Unmarshal(req, &msg); err != nil {
 		return nil, err
@@ -703,6 +726,9 @@ func (s *Supervisor) call(req []byte, passthrough bool) (json.RawMessage, error)
 			if err == nil && env.Kind() == acp.KindRequest {
 				reply, _ := acp.ErrorResponse(env.ID, acp.RPCError{Code: acp.CodeInternalError, Message: "agy-acp-muzzle: restoring"})
 				_ = s.toKernel(reply)
+			}
+			if err == nil && env.Kind() == acp.KindNotification && onNote != nil {
+				onNote(env)
 			}
 		case <-deadline:
 			return nil, errors.New("timed out")
