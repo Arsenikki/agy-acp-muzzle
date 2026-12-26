@@ -43,13 +43,14 @@ type turn struct {
 	client    string // the client's prompt request id (the map key, unless continued)
 	content   bool   // any agent message text or tool call seen
 	errText   strings.Builder
-	answered  bool            // already failed by the watchdog; drop the kernel's answer
-	continues int             // continuation prompts sent after harness crashes
-	openTools map[string]bool // tool calls started and not yet completed or failed
+	answered  bool              // already failed by the watchdog; drop the kernel's answer
+	continues int               // continuation prompts sent after harness crashes
+	openTools map[string]string // tool calls started and not yet completed or failed -> title
+	toolWait  bool              // logged that the watchdog waits for a running tool call
 }
 
 func (s *Supervisor) startTurn(id, session string) {
-	s.turns[id] = &turn{session: session, client: id, openTools: map[string]bool{}}
+	s.turns[id] = &turn{session: session, client: id, openTools: map[string]string{}}
 }
 
 // observeUpdate records a kernel session/update for the turns of its session.
@@ -66,6 +67,7 @@ func (s *Supervisor) observeUpdate(env *acp.Envelope) {
 			} `json:"content"`
 			ToolCallID string `json:"toolCallId"`
 			Status     string `json:"status"`
+			Title      string `json:"title"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(env.Params, &p) != nil {
@@ -98,7 +100,9 @@ func (s *Supervisor) observeUpdate(env *acp.Envelope) {
 			case p.Update.Status == "completed" || p.Update.Status == "failed":
 				delete(t.openTools, id)
 			case p.Update.Kind == "tool_call" || p.Update.Status == "pending" || p.Update.Status == "in_progress":
-				t.openTools[id] = true
+				if title := p.Update.Title; title != "" || t.openTools[id] == "" {
+					t.openTools[id] = title
+				}
 			}
 		}
 	}
@@ -230,10 +234,24 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 	if now.Sub(s.lastKernelOutput) < s.TurnTimeout {
 		return false
 	}
+	silent := now.Sub(s.lastKernelOutput)
 	failed := false
 	for _, t := range s.turns {
 		if t.answered {
 			continue
+		}
+		// The kernel keeps a turn open, silently, while a tool call it started
+		// runs (e.g. a background command: a render, a download). That is work,
+		// not a stall: allow ToolTimeout for it instead.
+		tool := t.runningTool()
+		if tool != "" {
+			if s.ToolTimeout <= 0 || silent < max(s.ToolTimeout, s.TurnTimeout) {
+				if !t.toolWait {
+					t.toolWait = true
+					s.Log.Info("turn silent while a tool call runs; waiting for it", "session", t.session, "tool", tool, "toolTimeout", s.ToolTimeout)
+				}
+				continue
+			}
 		}
 		t.answered = true
 		failed = true
@@ -245,10 +263,14 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 		if !t.content {
 			quota = s.storedQuota(t.session)
 		}
-		s.Log.Warn("turn timed out", "session", t.session, "silentFor", now.Sub(s.lastKernelOutput).Round(time.Second))
+		s.Log.Warn("turn timed out", "session", t.session, "silentFor", silent.Round(time.Second), "tool", tool)
 		cancel, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": t.session}})
 		_ = s.toKernel(cancel)
-		_ = s.replyError(json.RawMessage(t.client), CodeTurnFailed, "agy-acp-muzzle: turn timed out: no output from the kernel for "+s.TurnTimeout.String()+quota)
+		msg := "agy-acp-muzzle: turn timed out: no output from the kernel for " + s.TurnTimeout.String() + quota
+		if tool != "" {
+			msg = fmt.Sprintf("agy-acp-muzzle: turn timed out: tool call %q still running after %s without output", tool, s.ToolTimeout)
+		}
+		_ = s.replyError(json.RawMessage(t.client), CodeTurnFailed, msg)
 	}
 	return failed
 }
@@ -267,6 +289,18 @@ func (s *Supervisor) storedQuota(session string) string {
 	}
 	s.Log.Warn("turn failed on a recorded quota error", "session", session)
 	return "; the kernel recorded a quota error:\n" + q
+}
+
+// runningTool names a tool call of the turn still running ("" if none).
+func (t *turn) runningTool() string {
+	name := ""
+	for id, title := range t.openTools {
+		if title != "" {
+			return title
+		}
+		name = id
+	}
+	return name
 }
 
 // watchdogInterval is how often stalled turns and drains are checked.

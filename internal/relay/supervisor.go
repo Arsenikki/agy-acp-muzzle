@@ -59,6 +59,10 @@ type Supervisor struct {
 	// for that long (zero disables). See turns.go.
 	TurnGuard   bool
 	TurnTimeout time.Duration
+	// ToolTimeout replaces TurnTimeout while a tool call of the turn is still
+	// running: the kernel is silent while it waits for a background command
+	// (zero: wait for the tool however long it takes).
+	ToolTimeout time.Duration
 	// AutoContinue is how often a turn the kernel's harness crashed in is
 	// continued before the crash reaches the client (zero disables).
 	AutoContinue int

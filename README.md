@@ -24,7 +24,8 @@ resource and reliability gaps fixed on the way.
 - **Visible failures:**
   - denied actions, kernel errors reported as text, and empty turns become
     JSON-RPC errors instead of quiet successes;
-  - a watchdog cancels turns whose kernel goes silent;
+  - a watchdog cancels turns whose kernel goes silent, but waits (up to
+    `--tool-timeout`) while a tool call such as a long background command runs;
   - an exhausted model quota fails the turn with the kernel's "Usage Limit
     Reached" text and reset time, also when the kernel recorded the quota
     error in its conversation store but ended (or stalled) the turn silently;
@@ -122,6 +123,7 @@ A single run can then be locked with `paseo run --env AGY_LOCKDOWN=1 …`.
 | `--locked` | `AGY_LOCKDOWN` | off | locked session |
 | `--idle-timeout` | `AGY_ACP_MUZZLE_IDLE_TIMEOUT` | `3m` | stop an idle kernel (`0` keeps it) |
 | `--turn-timeout` | `AGY_ACP_MUZZLE_TURN_TIMEOUT` | `10m` | fail a turn after this long without kernel output |
+| `--tool-timeout` | `AGY_ACP_MUZZLE_TOOL_TIMEOUT` | `2h` | the same while a tool call is running, e.g. a background render (`0`: no limit) |
 | `--turn-guard` | | on | fail kernel-error and empty turns |
 | `--auto-continue` | `AGY_ACP_MUZZLE_AUTO_CONTINUE` | `2` | continue a turn the kernel's harness crashed in up to this many times (`0` disables) |
 | `--steer-grace` | `AGY_ACP_MUZZLE_STEER_GRACE` | `1s` | a prompt this soon after a cancel steers: the turn is cancelled only once no tool call runs (`0` forwards cancels at once) |
