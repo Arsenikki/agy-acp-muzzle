@@ -242,7 +242,7 @@ func (f *fakeKernels) start() (*Process, error) {
 				case "tool":
 					toolUpdate := func(kind, status string) {
 						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-							"sessionId": "s1", "update": map[string]any{"sessionUpdate": kind, "toolCallId": "t1", "status": status},
+							"sessionId": "s1", "update": map[string]any{"sessionUpdate": kind, "toolCallId": "t1", "status": status, "title": "sleep 120"},
 						}})
 					}
 					toolUpdate("tool_call", "in_progress")
@@ -1972,4 +1972,61 @@ func TestMaterializeReconcilesStaleCachedModeAndRespectsPolicy(t *testing.T) {
 			t.Fatalf("kernel got %v, want %v (refused mode must not be sent)", got, want)
 		}
 	})
+}
+
+// The kernel is silent while a tool call it started runs (e.g. a background
+// render): the turn is working, so the watchdog waits for the tool instead.
+func TestWatchdogWaitsForRunningTool(t *testing.T) {
+	f := &fakeKernels{toolDuration: 400 * time.Millisecond, toolEndsTurn: true}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.TurnTimeout = 100 * time.Millisecond
+		s.ToolTimeout = time.Minute
+	})
+	openSession(c)
+	c.send(prompt(3, "tool"))
+	r, _ := c.response(3)
+	if r["result"] == nil {
+		t.Fatalf("a turn waiting for its tool call was failed: %v", r)
+	}
+	if f.eventLog() != "[tool-done]" {
+		t.Fatalf("events = %s, want the tool to finish uncancelled", f.eventLog())
+	}
+}
+
+// A tool call that runs past ToolTimeout without output fails the turn, naming the tool.
+func TestWatchdogToolTimeout(t *testing.T) {
+	f := &fakeKernels{} // the tool never finishes
+	c := runWith(t, f, func(s *Supervisor) {
+		s.TurnTimeout = 50 * time.Millisecond
+		s.ToolTimeout = 300 * time.Millisecond
+	})
+	openSession(c)
+	start := time.Now()
+	c.send(prompt(3, "tool"))
+	r, _ := c.response(3)
+	took := time.Since(start)
+	e, _ := r["error"].(map[string]any)
+	if e == nil || !strings.Contains(e["message"].(string), `tool call "sleep 120" still running after 300ms`) {
+		t.Fatalf("got %v", r)
+	}
+	if took < 300*time.Millisecond {
+		t.Fatalf("failed after %s: before the tool timeout", took)
+	}
+	waitFor(t, func() bool { return strings.Contains(f.eventLog(), "cancel") })
+}
+
+// ToolTimeout 0 waits for a running tool however long it takes; a turn with
+// no tool running still fails after TurnTimeout.
+func TestWatchdogNoToolLimit(t *testing.T) {
+	f := &fakeKernels{toolDuration: 300 * time.Millisecond, toolEndsTurn: true}
+	c := runWith(t, f, func(s *Supervisor) { s.TurnTimeout = 50 * time.Millisecond })
+	openSession(c)
+	c.send(prompt(3, "tool"))
+	if r, _ := c.response(3); r["result"] == nil {
+		t.Fatalf("tool turn failed: %v", r)
+	}
+	c.send(prompt(4, "hang"))
+	if r, _ := c.response(4); r["error"] == nil {
+		t.Fatalf("silent turn without a tool should fail: %v", r)
+	}
 }

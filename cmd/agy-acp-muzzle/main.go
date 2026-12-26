@@ -60,6 +60,7 @@ func run(args []string) int {
 	fs.Var(&additionalDirs, "additional-dirs", "extra existing directories exposed to open sessions via ACP additionalDirectories (repeatable, comma-separated; also $AGY_ACP_MUZZLE_ADDITIONAL_DIRS)")
 	turnGuard := fs.Bool("turn-guard", true, "fail turns that end in a kernel error text or without any output")
 	turnTimeout := fs.Duration("turn-timeout", envDuration("AGY_ACP_MUZZLE_TURN_TIMEOUT", 10*time.Minute), "fail and cancel a turn whose kernel produces no output for this long (0 disables)")
+	toolTimeout := fs.Duration("tool-timeout", envDuration("AGY_ACP_MUZZLE_TOOL_TIMEOUT", 2*time.Hour), "while a tool call runs (e.g. a background command), allow this long without output instead (0: no limit)")
 	autoContinue := fs.Int("auto-continue", envInt("AGY_ACP_MUZZLE_AUTO_CONTINUE", 2), "continue a turn the kernel's harness crashed in up to this many times before failing it (0 disables)")
 	steerGrace := fs.Duration("steer-grace", envDuration("AGY_ACP_MUZZLE_STEER_GRACE", time.Second), "hold a cancel back this long: a prompt within it steers, cancelling the turn only once no tool call runs (0 forwards cancels at once)")
 	steerWait := fs.Duration("steer-wait", envDuration("AGY_ACP_MUZZLE_STEER_WAIT", 30*time.Second), "when steering, cancel the turn after this long even if a tool call still runs")
@@ -110,7 +111,7 @@ func run(args []string) int {
 		return 2
 	}
 
-	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, additionalDirs: additionalDirs, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, autoContinue: *autoContinue, steerGrace: *steerGrace, steerWait: *steerWait, convRetention: *convRetention, convMaxBytes: *convMaxBytes, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
+	o := options{argv: argv, locked: *locked, tmpBase: *tmpBase, sandbox: sb, flatModels: *flatModels, disabledTools: disabledTools, additionalDirs: additionalDirs, idleTimeout: *idle, turnGuard: *turnGuard, turnTimeout: *turnTimeout, toolTimeout: *toolTimeout, autoContinue: *autoContinue, steerGrace: *steerGrace, steerWait: *steerWait, convRetention: *convRetention, convMaxBytes: *convMaxBytes, cache: !*noCache, stdin: os.Stdin, stdout: os.Stdout}
 	if o.srcHome, err = sourceGeminiHome(); err != nil {
 		log.Error("cannot resolve the Gemini home", "err", err)
 		return 1
@@ -163,6 +164,7 @@ type options struct {
 	disabledTools  []string      // built-in tools taken away from open sessions
 	additionalDirs []string      // extra directories exposed to open sessions
 	turnTimeout    time.Duration // fail a turn after this long without kernel output
+	toolTimeout    time.Duration // the same while a tool call runs
 	autoContinue   int           // continuations of a turn after harness crashes
 	steerGrace     time.Duration // hold a cancel back this long to see whether it steers
 	steerWait      time.Duration // longest wait for a safe point when steering
@@ -251,6 +253,7 @@ func serve(log *slog.Logger, o options) (int, error) {
 		TurnGuard:         o.turnGuard,
 		HideModelVariants: !o.flatModels,
 		TurnTimeout:       o.turnTimeout,
+		ToolTimeout:       o.toolTimeout,
 		AutoContinue:      o.autoContinue,
 		SteerGrace:        o.steerGrace,
 		SteerWait:         o.steerWait,

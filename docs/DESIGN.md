@@ -221,7 +221,15 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   The error text is caught even after other text of the turn.
   `--turn-timeout` (default 10 min) fails and cancels a turn whose kernel
   is silent that long. It doesn't fire while the kernel waits on the client
-  (e.g. a permission prompt).
+  (e.g. a permission prompt). The kernel also keeps a turn open, silently,
+  while a background command it started runs: measured, the agent replied
+  "started", the turn stayed silent for the 120 s of a background
+  `sleep 120`, then the kernel woke the agent and ended the turn. Renders and
+  downloads in real sessions ran past 10 min and were failed. So while a
+  tool call of the turn is still running (`tool_call` with no `completed` or
+  `failed` update yet), `--tool-timeout` (default 2 h) applies instead, and a
+  timeout names the tool. Verified: with `--turn-timeout 60s` a 120 s
+  background command now completes and the turn ends normally.
 - **Quota errors:** with the model quota used up, a fresh session's turn
   ends with the kernel's text "Usage Limit Reached … Your limit will reset
   in 2 days, 12 hours." and a successful `end_turn`; the turn guard fails it
