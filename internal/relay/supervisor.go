@@ -186,7 +186,11 @@ func (s *Supervisor) Run() error {
 
 	idle := time.NewTimer(time.Hour)
 	idle.Stop()
-	watchdog := time.NewTicker(watchdogInterval(s.TurnTimeout))
+	tick := watchdogInterval(s.TurnTimeout)
+	if s.AutoResume && s.TurnTimeout > 0 {
+		tick = min(tick, watchdogInterval(resumeRetryTimeout))
+	}
+	watchdog := time.NewTicker(tick)
 	defer watchdog.Stop()
 	steerTicker := time.NewTicker(steerTick)
 	defer steerTicker.Stop()
@@ -513,6 +517,7 @@ func (s *Supervisor) relay(env *acp.Envelope, err error, line []byte) error {
 		}
 	} else if err == nil {
 		s.observeUpdate(env)
+		line = hideTranscript(line)
 		// Kernel requests and notifications name kernel session ids; the
 		// client knows lazily created sessions by their placeholders.
 		if ph, ok := s.realToLazy[sessionIDOf(env.Params)]; ok {
@@ -635,24 +640,29 @@ func (s *Supervisor) restore() error {
 		s.Cache.SaveInitialize(result)
 	}
 	for _, sid := range s.order {
-		rec := s.sessions[sid]
-		var params map[string]json.RawMessage
-		if json.Unmarshal(rec.params, &params) != nil {
-			params = map[string]json.RawMessage{}
-		}
-		params["sessionId"], _ = json.Marshal(sid)
-		req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 0, "method": "session/load", "params": params})
-		if _, err := s.call(req, false); err != nil {
-			s.Log.Warn("session not restored", "session", sid, "err", err)
-			continue
-		}
-		for _, setting := range rec.settings {
-			if _, err := s.call(setting, false); err != nil {
-				s.Log.Warn("setting not restored", "session", sid, "err", err)
-			}
-		}
+		s.restoreSession(sid, s.sessions[sid])
 	}
 	return nil
+}
+
+// restoreSession loads a session into the running kernel (dropping its
+// history replay) and re-applies its settings.
+func (s *Supervisor) restoreSession(sid string, rec *sessionRec) {
+	var params map[string]json.RawMessage
+	if json.Unmarshal(rec.params, &params) != nil || params == nil {
+		params = map[string]json.RawMessage{}
+	}
+	params["sessionId"], _ = json.Marshal(sid)
+	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 0, "method": "session/load", "params": params})
+	if _, err := s.call(req, false); err != nil {
+		s.Log.Warn("session not restored", "session", sid, "err", err)
+		return
+	}
+	for _, setting := range rec.settings {
+		if _, err := s.call(setting, false); err != nil {
+			s.Log.Warn("setting not restored", "session", sid, "err", err)
+		}
+	}
 }
 
 // call sends req (its id replaced by a supervisor id) to the kernel and waits

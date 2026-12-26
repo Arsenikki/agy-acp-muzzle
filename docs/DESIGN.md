@@ -236,17 +236,24 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   turns no longer ended after the answer, then every prompt ended at once
   with no output, on every model, even with the unfinished last turn
   removed. A fresh session on the same account answered normally, and the
-  stuck conversation still loaded. With `--auto-resume` (default on), a
-  turn that ends without any output, or is silent from the start with no
-  tool running, and that no recorded quota error explains, is resumed once:
+  stuck conversation still loaded; a second prompt in it hung instead of
+  ending. With `--auto-resume` (default on), a turn that ends without any
+  output is first sent again in the same session (a one-off empty turn then
+  succeeds); if that retry is silent for 60 s, or a turn is silent from the
+  start with no tool running for `--turn-timeout`, and no recorded quota
+  error explains it, the turn is resumed once (all stuck turns of the
+  connection behind one kernel restart; until the switch is complete the
+  stuck session stays the client's, and a failure or cancel puts it back):
   the kernel is restarted without the stuck session, its history replay is
   captured and condensed into a text transcript (the first user message
   plus the latest ~150k characters; tool calls by title, no outputs or
   images), a fresh session gets the same parameters and settings, the
   client's session id is pointed at it (persisted for placeholders), and
   the client's prompt is sent again behind the transcript, with a notice.
-  Measured on a copy of that conversation: resumed in 3.5 s, the fresh
-  session started at ~45k input tokens and answered in context.
+  Replays of the fresh session show a short note instead of the transcript.
+  Measured on a copy of that conversation: empty turn, retry silent, resumed
+  72 s later in 4 s; the fresh session started at ~47k input tokens,
+  answered in context, and the next prompt went to it.
 - **Quota errors:** with the model quota used up, a fresh session's turn
   ends with the kernel's text "Usage Limit Reached … Your limit will reset
   in 2 days, 12 hours." and a successful `end_turn`; the turn guard fails it
