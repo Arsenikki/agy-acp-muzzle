@@ -247,7 +247,9 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   connection behind one kernel restart; until the switch is complete the
   stuck session stays the client's, and a failure or cancel puts it back):
   the kernel is restarted without the stuck session, its history replay is
-  captured and condensed into a text transcript (the first user message
+  captured (then that kernel is stopped as well: live, a loaded stuck
+  conversation wedged its kernel, and a fresh session's prompt in it never
+  started) and condensed into a text transcript (the first user message
   plus the latest ~150k characters; tool calls by title, no outputs or
   images), a fresh session gets the same parameters and settings, the
   client's session id is pointed at it (persisted for placeholders), and

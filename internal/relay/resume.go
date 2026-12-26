@@ -170,78 +170,132 @@ func (s *Supervisor) runResumes() {
 	for _, t := range todo {
 		s.inflightClient[t.client] = "session/prompt" // reset() forgot them; they are still open
 	}
+	// Phase 1: the stuck conversations still load; keep their history replays.
+	type job struct {
+		t       *turn
+		history []*acp.Envelope
+		err     error
+	}
+	jobs := make([]*job, len(todo))
 	startErr := s.startKernel(true)
-	// The resumed prompts go out only after every switch: their answers would
-	// otherwise arrive during a later history load, which drops other output.
+	for i, t := range todo {
+		jobs[i] = &job{t: t, err: startErr}
+		if startErr == nil {
+			jobs[i].history, jobs[i].err = s.captureHistory(t, recs[t])
+		}
+	}
+	// A loaded stuck conversation can wedge its kernel (live, a fresh
+	// session's prompt in it never started), so the fresh sessions get a
+	// clean one.
+	if startErr == nil {
+		s.stopKernel("stuck conversations read; fresh sessions get a clean kernel")
+		for _, j := range jobs {
+			if _, open := s.inflightClient[j.t.client]; open || j.err == nil {
+				s.inflightClient[j.t.client] = "session/prompt" // reset() forgot them; still open
+			}
+		}
+		startErr = s.startKernel(true)
+		for _, j := range jobs {
+			if j.err == nil {
+				j.err = startErr
+			}
+		}
+	}
+	// Phase 2: fresh sessions. The resumed prompts go out only after every
+	// switch: an answer arriving during a later call would be dropped.
 	var prompts [][]byte
-	for _, t := range todo {
-		err := startErr
-		if err == nil {
+	putBack := false
+	for _, j := range jobs {
+		t := j.t
+		if j.err == nil {
 			var req []byte
-			if req, err = s.resume(t, recs[t]); req != nil {
+			if req, j.err = s.switchSession(t, recs[t], j.history); req != nil {
 				prompts = append(prompts, req)
 				continue
 			}
 		}
-		// Not switched: the stuck session stays the client's.
+		// Not switched: the stuck session stays the client's. It is not loaded
+		// into this clean kernel (it could wedge it); see below.
 		s.sessions[t.session] = recs[t]
 		s.order = append(s.order, t.session)
-		if s.k != nil {
-			s.restoreSession(t.session, recs[t])
-		}
-		if _, open := s.inflightClient[t.client]; open && err != nil {
-			s.Log.Error("resuming in a fresh session failed", "session", t.session, "err", err)
+		putBack = true
+		if _, open := s.inflightClient[t.client]; open && j.err != nil && !errors.Is(j.err, errResumeCancelled) {
+			s.Log.Error("resuming in a fresh session failed", "session", t.session, "err", j.err)
 			delete(s.inflightClient, t.client)
 			_ = s.replyError(json.RawMessage(t.client), CodeTurnFailed,
-				"agy-acp-muzzle: the conversation stopped responding, and resuming it in a fresh session failed: "+err.Error())
+				"agy-acp-muzzle: the conversation stopped responding, and resuming it in a fresh session failed: "+j.err.Error())
 		}
 	}
 	s.syncLive()
+	if putBack && len(prompts) == 0 {
+		// Nothing switched: stop, so the next request restores every session
+		// (the put-back ones included) into a new kernel.
+		s.stopKernel("resume did not complete")
+		return
+	}
 	s.lastKernelOutput = time.Now()
 	for _, req := range prompts {
 		_ = s.toKernel(req)
 	}
 }
 
-// resume moves one stuck turn's conversation to a fresh session and returns
-// the prompt to send there. A nil prompt means the client's session was not
-// switched (a cancel, an error): the caller puts the old one back.
-func (s *Supervisor) resume(t *turn, rec *sessionRec) (_ []byte, err error) {
-	old := t.session
-	clientSID := s.clientSID(old)
+// errResumeCancelled marks a resume the client cancelled (already answered).
+var errResumeCancelled = errors.New("cancelled")
+
+// resumeTrigger sets the trigger for a turn being resumed, so a client cancel
+// is answered at once, and reports whether the turn is cancelled already
+// (also by a cancel read into the backlog meanwhile). The returned func ends
+// it; it turns an error after a cancel into errResumeCancelled.
+func (s *Supervisor) resumeTrigger(t *turn) (cancelled bool, done func(*error)) {
+	clientSID := s.clientSID(t.session)
 	s.trigger = &trigger{id: json.RawMessage(t.client), method: "session/prompt", session: clientSID}
-	defer func() {
-		// A cancel was answered already (readClient): a later failure is not news to the client.
-		if err != nil && s.trigger.isCancelled() {
-			delete(s.inflightClient, t.client)
-			err = nil
-		}
-		s.trigger = nil
-	}()
-	if s.cancelQueued(clientSID) { // read while the kernel restarted
+	if s.cancelQueued(clientSID) {
 		s.trigger.cancelled = true
 		_ = s.replyCancelled(json.RawMessage(t.client))
 	}
-	if s.trigger.isCancelled() {
-		delete(s.inflightClient, t.client)
-		return nil, nil // answered as cancelled
+	done = func(err *error) {
+		if s.trigger.isCancelled() {
+			delete(s.inflightClient, t.client)
+			if *err == nil || !errors.Is(*err, errResumeCancelled) {
+				*err = errResumeCancelled
+			}
+		}
+		s.trigger = nil
 	}
+	return s.trigger.isCancelled(), done
+}
 
-	// The stuck conversation still loads: keep its history replay.
-	var history []*acp.Envelope
-	load, err := s.sessionRequest("session/load", rec.params, old)
+// captureHistory loads a stuck conversation and returns its history replay.
+func (s *Supervisor) captureHistory(t *turn, rec *sessionRec) (history []*acp.Envelope, err error) {
+	cancelled, done := s.resumeTrigger(t)
+	defer done(&err)
+	if cancelled {
+		return nil, errResumeCancelled
+	}
+	load, err := s.sessionRequest("session/load", rec.params, t.session)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := s.callWith(load, false, func(env *acp.Envelope) {
-		if env.Method == "session/update" && sessionIDOf(env.Params) == old {
+		if env.Method == "session/update" && sessionIDOf(env.Params) == t.session {
 			history = append(history, env)
 		}
 	}); err != nil {
 		return nil, fmt.Errorf("loading the stuck conversation: %w", err)
 	}
+	return history, nil
+}
 
-	// A fresh session with the same parameters and settings.
+// switchSession creates the fresh session, points the client's session id at
+// it, and returns the prompt to send there (nil: not switched).
+func (s *Supervisor) switchSession(t *turn, rec *sessionRec, history []*acp.Envelope) (_ []byte, err error) {
+	cancelled, done := s.resumeTrigger(t)
+	defer done(&err)
+	if cancelled {
+		return nil, errResumeCancelled
+	}
+	old := t.session
+	clientSID := s.clientSID(old)
 	newReq, err := s.sessionRequest("session/new", rec.params, "")
 	if err != nil {
 		return nil, err
@@ -270,8 +324,7 @@ func (s *Supervisor) resume(t *turn, rec *sessionRec) (_ []byte, err error) {
 		fresh.settings = append(fresh.settings, mapped)
 	}
 	if s.trigger.isCancelled() {
-		delete(s.inflightClient, t.client)
-		return nil, nil
+		return nil, errResumeCancelled
 	}
 
 	// Switch: the client keeps its session id; it now names the fresh session.
