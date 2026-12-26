@@ -2460,3 +2460,82 @@ func TestAutoResumeCancelThenErrorAnswersOnce(t *testing.T) {
 		}
 	}
 }
+
+// The user cancels a hung turn and sends a new message: the kernel never
+// acknowledges the cancel, so the held message is resumed in a fresh session
+// instead of going to the hung kernel.
+func TestAutoResumeHeldPromptAfterUnacknowledgedCancel(t *testing.T) {
+	old := drainTimeout
+	drainTimeout = 200 * time.Millisecond
+	defer func() { drainTimeout = old }()
+	f := &fakeKernels{freshIDs: true}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.TurnGuard, s.AutoResume = true, true
+		s.TurnTimeout = time.Minute
+	})
+	openSession(c)
+	c.send(prompt(3, "hang"))
+	time.Sleep(50 * time.Millisecond)
+	c.send(cancelLine("s1"))
+	if r, _ := c.response(3); r["result"].(map[string]any)["stopReason"] != "cancelled" {
+		t.Fatalf("cancel: %v", r)
+	}
+	start := time.Now()
+	c.send(prompt(4, "still there?"))
+	r, notes := c.response(4)
+	if r["result"] == nil || !strings.Contains(fmt.Sprint(notes), "fresh session") {
+		t.Fatalf("got %v %v", r, notes)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("resumed after %s", took)
+	}
+	// The held message went to the fresh session, not the hung one.
+	pr := f.message(1, "session/prompt")
+	if blocks := promptOf(pr); pr["params"].(map[string]any)["sessionId"] != "s2" || blocks[len(blocks)-1].(map[string]any)["text"] != "still there?" {
+		t.Fatalf("resumed prompt: %v", pr)
+	}
+	for _, m := range f.received[0] {
+		if m["method"] == "session/prompt" && promptText(m) == "still there?" {
+			t.Fatal("held message was sent to the hung kernel")
+		}
+	}
+}
+
+// A turn completely silent from the start counts as stuck after
+// resumeSilentTimeout, not TurnTimeout.
+func TestAutoResumeSilentFromStartIsQuick(t *testing.T) {
+	old := resumeSilentTimeout
+	resumeSilentTimeout = 150 * time.Millisecond
+	defer func() { resumeSilentTimeout = old }()
+	f := &fakeKernels{freshIDs: true}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.TurnGuard, s.AutoResume = true, true
+		s.TurnTimeout = time.Minute
+	})
+	openSession(c)
+	start := time.Now()
+	c.send(prompt(3, "hang"))
+	r, _ := c.response(3)
+	if r["result"] == nil {
+		t.Fatalf("got %v", r)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("resumed after %s: waited for the turn timeout", took)
+	}
+}
+
+// Without AutoResume a silent turn still waits the full TurnTimeout.
+func TestSilentTurnWithoutAutoResumeWaitsTurnTimeout(t *testing.T) {
+	old := resumeSilentTimeout
+	resumeSilentTimeout = 50 * time.Millisecond
+	defer func() { resumeSilentTimeout = old }()
+	f := &fakeKernels{}
+	c := runWith(t, f, func(s *Supervisor) { s.TurnTimeout = 400 * time.Millisecond })
+	openSession(c)
+	start := time.Now()
+	c.send(prompt(3, "hang"))
+	r, _ := c.response(3)
+	if r["error"] == nil || time.Since(start) < 400*time.Millisecond {
+		t.Fatalf("got %v after %s", r, time.Since(start))
+	}
+}

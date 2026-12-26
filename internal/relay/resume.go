@@ -36,6 +36,11 @@ import (
 // thoughts included, within seconds).
 var resumeRetryTimeout = time.Minute
 
+// resumeSilentTimeout is how long a turn may stay completely silent from the
+// start (no text, no thoughts, no tool call) before it counts as stuck; a
+// working kernel streams something, thoughts included, well before.
+var resumeSilentTimeout = 3 * time.Minute
+
 // resumeBudget bounds the transcript (bytes): the first user message and as
 // many of the latest entries as fit.
 const resumeBudget = 150_000
@@ -82,6 +87,32 @@ func (s *Supervisor) queueResume(t *turn) {
 	s.Log.Warn("conversation stuck; resuming it in a fresh session", "session", t.session)
 	s.inflightClient[t.client] = "session/prompt"
 	s.resumes = append(s.resumes, t)
+}
+
+// resumeHeld handles a cancel the kernel never acknowledged: its turn hangs,
+// so the prompt held behind it is resumed in a fresh session instead of being
+// sent to the hung one. It reports whether it did.
+func (s *Supervisor) resumeHeld(session string) bool {
+	held := s.held[session]
+	if !s.AutoResume || len(held) != 1 || s.sessions[session] == nil {
+		return false
+	}
+	env, err := acp.Parse(held[0])
+	if err != nil {
+		return false
+	}
+	s.startTurn(string(env.ID), session, env.Params)
+	t := s.turns[string(env.ID)]
+	delete(s.turns, string(env.ID))
+	if !s.canResume(t) {
+		return false
+	}
+	delete(s.held, session)
+	delete(s.draining, session)
+	delete(s.steers, session)
+	s.Log.Warn("cancelled turn never ended: the kernel hangs", "session", session)
+	s.queueResume(t)
+	return true
 }
 
 // clientSID is the client's id for a kernel session.

@@ -239,8 +239,10 @@ Run with `cmd/acp-smoke` through the muzzle, in a container on Linux 6.18
   stuck conversation still loaded; a second prompt in it hung instead of
   ending. With `--auto-resume` (default on), a turn that ends without any
   output is first sent again in the same session (a one-off empty turn then
-  succeeds); if that retry is silent for 60 s, or a turn is silent from the
-  start with no tool running for `--turn-timeout`, and no recorded quota
+  succeeds); if that retry is silent for 60 s, a turn is completely silent
+  from the start (no text, thoughts or tool call) for 3 min, or a cancel is
+  never acknowledged (the prompt held behind it then goes to a fresh session
+  instead of the hung kernel), and no recorded quota
   error explains it, the turn is resumed once (all stuck turns of the
   connection behind one kernel restart; until the switch is complete the
   stuck session stays the client's, and a failure or cancel puts it back):

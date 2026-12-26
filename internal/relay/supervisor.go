@@ -186,9 +186,11 @@ func (s *Supervisor) Run() error {
 
 	idle := time.NewTimer(time.Hour)
 	idle.Stop()
-	tick := watchdogInterval(s.TurnTimeout)
+	// Tick often enough for the shortest limit: cancelled-turn drains, and with
+	// AutoResume the early give-ups on silent turns (see turnLimit).
+	tick := min(watchdogInterval(s.TurnTimeout), watchdogInterval(drainTimeout))
 	if s.AutoResume && s.TurnTimeout > 0 {
-		tick = min(tick, watchdogInterval(resumeRetryTimeout))
+		tick = min(tick, watchdogInterval(resumeRetryTimeout), watchdogInterval(resumeSilentTimeout))
 	}
 	watchdog := time.NewTicker(tick)
 	defer watchdog.Stop()
