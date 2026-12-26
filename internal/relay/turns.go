@@ -251,9 +251,7 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 	}
 	limit := s.TurnTimeout
 	for _, t := range s.turns {
-		if t.silentRetry() {
-			limit = min(limit, resumeRetryTimeout)
-		}
+		limit = min(limit, s.turnLimit(t))
 	}
 	if now.Sub(s.lastKernelOutput) < limit {
 		return false
@@ -264,8 +262,8 @@ func (s *Supervisor) checkStalledTurns(now time.Time) bool {
 		if t.answered {
 			continue
 		}
-		if silent < s.TurnTimeout && !t.silentRetry() {
-			continue // only a silent retry is given up on early
+		if silent < s.turnLimit(t) {
+			continue
 		}
 		// The kernel keeps a turn open, silently, while a tool call it started
 		// runs (e.g. a background command: a render, a download). That is work,
@@ -325,12 +323,20 @@ func (s *Supervisor) storedQuota(session string) string {
 	return "; the kernel recorded a quota error:\n" + q
 }
 
-// silentRetry reports whether the turn is an empty turn sent again (see
-// retryTurn) that has produced nothing yet: in a stuck conversation the retry
-// hangs instead of ending at once, so it is given up on after
-// resumeRetryTimeout, not TurnTimeout.
-func (t *turn) silentRetry() bool {
-	return t.retried && !t.resumed && !t.content && len(t.openTools) == 0
+// turnLimit is how long the turn may go without kernel output. With
+// AutoResume, a turn that has produced nothing at all is given up on early:
+// after resumeRetryTimeout if it is an empty turn sent again (in a stuck
+// conversation the retry hangs), after resumeSilentTimeout otherwise.
+func (s *Supervisor) turnLimit(t *turn) time.Duration {
+	limit := s.TurnTimeout
+	if s.AutoResume && !t.resumed && !t.content && len(t.openTools) == 0 {
+		if t.retried {
+			limit = min(limit, resumeRetryTimeout)
+		} else {
+			limit = min(limit, resumeSilentTimeout)
+		}
+	}
+	return limit
 }
 
 // runningTool names a tool call of the turn still running ("" if none).

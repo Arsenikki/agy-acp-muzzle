@@ -20,7 +20,7 @@ import (
 // session is held and forwarded once the old turn is over.
 
 // drainTimeout bounds how long a new prompt waits for a cancelled turn.
-const drainTimeout = 30 * time.Second
+var drainTimeout = 30 * time.Second
 
 // kernelCancelledMessage is how the kernel words a cancelled turn when it
 // answers the prompt with an error instead of stopReason "cancelled".
@@ -148,9 +148,12 @@ func (s *Supervisor) expireDrains(now time.Time) bool {
 	ended := false
 	for session, since := range s.draining {
 		if now.Sub(since) >= drainTimeout {
+			ended = true
+			if s.resumeHeld(session) {
+				continue
+			}
 			s.Log.Warn("cancelled turn never ended; releasing held prompts", "session", session)
 			s.endDrain(session)
-			ended = true
 		}
 	}
 	return ended
