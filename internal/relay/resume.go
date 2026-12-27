@@ -174,6 +174,7 @@ func (s *Supervisor) runResumes() {
 	type job struct {
 		t       *turn
 		history []*acp.Envelope
+		state   json.RawMessage // the stuck session's load result: its current mode and config
 		err     error
 	}
 	jobs := make([]*job, len(todo))
@@ -181,7 +182,7 @@ func (s *Supervisor) runResumes() {
 	for i, t := range todo {
 		jobs[i] = &job{t: t, err: startErr}
 		if startErr == nil {
-			jobs[i].history, jobs[i].err = s.captureHistory(t, recs[t])
+			jobs[i].history, jobs[i].state, jobs[i].err = s.captureHistory(t, recs[t])
 		}
 	}
 	// A loaded stuck conversation can wedge its kernel (live, a fresh
@@ -209,7 +210,7 @@ func (s *Supervisor) runResumes() {
 		t := j.t
 		if j.err == nil {
 			var req []byte
-			if req, j.err = s.switchSession(t, recs[t], j.history); req != nil {
+			if req, j.err = s.switchSession(t, recs[t], j.history, j.state); req != nil {
 				prompts = append(prompts, req)
 				continue
 			}
@@ -266,29 +267,81 @@ func (s *Supervisor) resumeTrigger(t *turn) (cancelled bool, done func(*error)) 
 }
 
 // captureHistory loads a stuck conversation and returns its history replay.
-func (s *Supervisor) captureHistory(t *turn, rec *sessionRec) (history []*acp.Envelope, err error) {
+// captureHistory loads a stuck conversation; it returns the history replay and
+// the load result (the session's current mode and config options).
+func (s *Supervisor) captureHistory(t *turn, rec *sessionRec) (history []*acp.Envelope, state json.RawMessage, err error) {
 	cancelled, done := s.resumeTrigger(t)
 	defer done(&err)
 	if cancelled {
-		return nil, errResumeCancelled
+		return nil, nil, errResumeCancelled
 	}
 	load, err := s.sessionRequest("session/load", rec.params, t.session)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if _, err := s.callWith(load, false, func(env *acp.Envelope) {
+	state, err = s.callWith(load, false, func(env *acp.Envelope) {
 		if env.Method == "session/update" && sessionIDOf(env.Params) == t.session {
 			history = append(history, env)
 		}
-	}); err != nil {
-		return nil, fmt.Errorf("loading the stuck conversation: %w", err)
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("loading the stuck conversation: %w", err)
 	}
-	return history, nil
+	return history, state, nil
+}
+
+// carryState gives a fresh session the stuck one's current mode and config
+// options (model, thinking level, ...) where they differ. The kernel keeps
+// these with the conversation and restores them on load, so a client need
+// not set them again after reconnecting, and the muzzle may never have seen
+// them set: live, a resumed session came up in the default mode (asking
+// permission for every command) while the client still showed "yolo". It
+// returns the settings applied, to be replayed on later restores.
+func (s *Supervisor) carryState(sid string, old, fresh json.RawMessage) [][]byte {
+	type state struct {
+		Modes struct {
+			CurrentModeID string `json:"currentModeId"`
+		} `json:"modes"`
+		ConfigOptions []struct {
+			ID           string          `json:"id"`
+			CurrentValue json.RawMessage `json:"currentValue"`
+		} `json:"configOptions"`
+	}
+	var o, n state
+	_ = json.Unmarshal(old, &o)
+	_ = json.Unmarshal(fresh, &n)
+	var applied [][]byte
+	apply := func(method string, params map[string]any) {
+		params["sessionId"] = sid
+		line, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 0, "method": method, "params": params})
+		if _, err := s.call(line, false); err != nil {
+			s.Log.Warn("could not carry a setting to the fresh session", "method", method, "err", err)
+			return
+		}
+		applied = append(applied, line)
+	}
+	if m := o.Modes.CurrentModeID; m != "" && m != n.Modes.CurrentModeID {
+		apply("session/set_mode", map[string]any{"modeId": m})
+	}
+	cur := map[string]string{}
+	for _, opt := range n.ConfigOptions {
+		cur[opt.ID] = string(opt.CurrentValue)
+	}
+	for _, opt := range o.ConfigOptions {
+		if opt.ID == "" || len(opt.CurrentValue) == 0 || cur[opt.ID] == string(opt.CurrentValue) {
+			continue
+		}
+		if opt.ID == "mode" && o.Modes.CurrentModeID != "" {
+			continue // set above
+		}
+		apply("session/set_config_option", map[string]any{"configId": opt.ID, "value": opt.CurrentValue})
+	}
+	return applied
 }
 
 // switchSession creates the fresh session, points the client's session id at
 // it, and returns the prompt to send there (nil: not switched).
-func (s *Supervisor) switchSession(t *turn, rec *sessionRec, history []*acp.Envelope) (_ []byte, err error) {
+func (s *Supervisor) switchSession(t *turn, rec *sessionRec, history []*acp.Envelope, state json.RawMessage) (_ []byte, err error) {
 	cancelled, done := s.resumeTrigger(t)
 	defer done(&err)
 	if cancelled {
@@ -322,6 +375,10 @@ func (s *Supervisor) switchSession(t *turn, rec *sessionRec, history []*acp.Enve
 			continue
 		}
 		fresh.settings = append(fresh.settings, mapped)
+	}
+	fresh.settings = append(fresh.settings, s.carryState(r.SessionID, state, res)...)
+	if opts := extractConfigOptions(state); len(opts) > 0 {
+		fresh.configOptions = opts
 	}
 	if s.trigger.isCancelled() {
 		return nil, errResumeCancelled
