@@ -2113,7 +2113,8 @@ func TestAutoResumeStuckConversation(t *testing.T) {
 	if p := f.message(1, "session/load")["params"].(map[string]any); p["sessionId"] != "s1" || p["cwd"] != "/w" {
 		t.Fatalf("history load: %v", p)
 	}
-	if got := f.methods(2); fmt.Sprint(got) != "[initialize session/new session/prompt]" {
+	// (the fake's load reports mode "default"; its session/new reports none, so the mode is carried)
+	if got := f.methods(2); fmt.Sprint(got) != "[initialize session/new session/set_mode session/prompt]" {
 		t.Fatalf("clean kernel got %v", got)
 	}
 	if p := f.message(2, "session/new")["params"].(map[string]any); p["cwd"] != "/w" {
@@ -2540,5 +2541,42 @@ func TestSilentTurnWithoutAutoResumeWaitsTurnTimeout(t *testing.T) {
 	r, _ := c.response(3)
 	if r["error"] == nil || time.Since(start) < 400*time.Millisecond {
 		t.Fatalf("got %v after %s", r, time.Since(start))
+	}
+}
+
+// The kernel restores a conversation's mode and config on load, so the client
+// never set them again and the muzzle never saw them: the fresh session gets
+// them from the stuck session's load result (live, it came up asking
+// permission for every command while the client still showed "yolo").
+func TestAutoResumeCarriesModeAndConfig(t *testing.T) {
+	f := &fakeKernels{freshIDs: true, emptySessions: map[string]bool{"s1": true}, loadResult: map[string]any{
+		"modes":         map[string]any{"currentModeId": "yolo"},
+		"configOptions": []any{map[string]any{"id": "model", "currentValue": "m"}, map[string]any{"id": "thinking_level", "currentValue": "high"}},
+	}}
+	c := runWith(t, f, func(s *Supervisor) {
+		s.TurnGuard, s.AutoResume = true, true
+		s.IdleTimeout = 150 * time.Millisecond
+	})
+	openSession(c)
+	c.send(prompt(3, "go on"))
+	if r, _ := c.response(3); r["result"] == nil {
+		t.Fatalf("resumed turn: %v", r)
+	}
+	want := "[initialize session/new session/set_mode session/set_config_option session/prompt]"
+	if got := f.methods(2); fmt.Sprint(got) != want {
+		t.Fatalf("clean kernel got %v, want %v", got, want)
+	}
+	if p := f.message(2, "session/set_mode")["params"].(map[string]any); p["modeId"] != "yolo" || p["sessionId"] != "s2" {
+		t.Fatalf("set_mode: %v", p)
+	}
+	if p := f.message(2, "session/set_config_option")["params"].(map[string]any); p["configId"] != "thinking_level" || p["value"] != "high" {
+		t.Fatalf("set_config_option: %v", p)
+	}
+	// Later restores replay them too.
+	waitFor(t, func() bool { _, stopped := f.counts(); return stopped == 3 })
+	c.send(prompt(4, "and then?"))
+	c.response(4)
+	if got := f.methods(3); fmt.Sprint(got) != "[initialize session/load session/set_mode session/set_config_option session/prompt]" {
+		t.Fatalf("restored kernel got %v", got)
 	}
 }
